@@ -1,0 +1,486 @@
+package com.mikevpn.client
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.mikevpn.client.data.MikeVpnPreferences
+import com.mikevpn.client.engine.MikeVpnService
+import com.mikevpn.client.engine.VpnPhase
+import com.mikevpn.client.engine.VpnRuntimeState
+import com.mikevpn.client.engine.VpnUiState
+import kotlinx.coroutines.delay
+
+/** User-facing build: one screen, one button. Everything else happens automatically. */
+@Composable
+internal fun VariantRoot() {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Accent.Idle,
+            background = Color(0xFF060A18),
+            surface = Color(0xFF0E1530),
+            onSurface = Ink.Primary,
+        ),
+    ) {
+        ConsumerHome()
+    }
+}
+
+private object Accent {
+    val Idle = Color(0xFF8C9BFF)
+    val Working = Color(0xFFFFC857)
+    val Connected = Color(0xFF3DF2B0)
+    val Error = Color(0xFFFF6B7A)
+}
+
+private object Ink {
+    val Primary = Color(0xFFEEF2FF)
+    val Secondary = Color(0xFF98A4CB)
+    val Muted = Color(0xFF68749B)
+}
+
+@Composable
+private fun ConsumerHome() {
+    val context = LocalContext.current
+    val vpn by VpnRuntimeState.state.collectAsState()
+    val preferences = remember { MikeVpnPreferences(context) }
+    var adBlock by remember { mutableStateOf(preferences.isAdBlockEnabled()) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) startAutoConnect(context)
+        else Toast.makeText(context, "Для работы VPN нужно разрешение", Toast.LENGTH_SHORT).show()
+    }
+    val connect: () -> Unit = {
+        val intent = VpnService.prepare(context)
+        if (intent == null) startAutoConnect(context) else permissionLauncher.launch(intent)
+    }
+    // Notification permission only affects the status notification; connecting continues either way.
+    val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { connect() }
+
+    val onPress: () -> Unit = {
+        when (vpn.phase) {
+            VpnPhase.CONNECTING, VpnPhase.CONNECTED -> context.startService(
+                Intent(context, MikeVpnService::class.java).setAction(MikeVpnService.ACTION_DISCONNECT),
+            )
+            VpnPhase.DISCONNECTED, VpnPhase.ERROR -> {
+                val needsNotificationPermission = Build.VERSION.SDK_INT >= 33 &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                if (needsNotificationPermission) notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) else connect()
+            }
+        }
+    }
+
+    val accent by animateColorAsState(
+        targetValue = when (vpn.phase) {
+            VpnPhase.DISCONNECTED -> Accent.Idle
+            VpnPhase.CONNECTING -> Accent.Working
+            VpnPhase.CONNECTED -> Accent.Connected
+            VpnPhase.ERROR -> Accent.Error
+        },
+        animationSpec = tween(600),
+        label = "accent",
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF060A18), Color(0xFF0A1130), Color(0xFF151040)))),
+    ) {
+        // Soft state-coloured aurora behind the button.
+        Canvas(Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(accent.copy(alpha = 0.22f), Color.Transparent),
+                    center = Offset(size.width / 2f, size.height * 0.42f),
+                    radius = size.width * 0.95f,
+                ),
+                radius = size.width * 0.95f,
+                center = Offset(size.width / 2f, size.height * 0.42f),
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Brand()
+            Spacer(Modifier.weight(0.7f))
+            StatusHeadline(vpn)
+            Spacer(Modifier.height(18.dp))
+            PowerButton(phase = vpn.phase, accent = accent, onClick = onPress)
+            Spacer(Modifier.height(22.dp))
+            StatusDetails(vpn, accent)
+            Spacer(Modifier.weight(1f))
+            AdBlockRow(
+                enabled = adBlock,
+                onChange = {
+                    adBlock = it
+                    preferences.setAdBlockEnabled(it)
+                },
+                accent = accent,
+            )
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "Серверы подбираются автоматически из открытого каталога сообщества. Они не принадлежат Mike VPN и не гарантируют приватность.",
+                color = Ink.Muted,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+@Composable
+private fun Brand() {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Canvas(Modifier.size(26.dp)) {
+            val w = size.width
+            val h = size.height
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(w * 0.5f, 0f)
+                lineTo(w * 0.95f, h * 0.17f)
+                lineTo(w * 0.95f, h * 0.52f)
+                cubicTo(w * 0.95f, h * 0.8f, w * 0.75f, h * 0.93f, w * 0.5f, h)
+                cubicTo(w * 0.25f, h * 0.93f, w * 0.05f, h * 0.8f, w * 0.05f, h * 0.52f)
+                lineTo(w * 0.05f, h * 0.17f)
+                close()
+            }
+            drawPath(path, Brush.linearGradient(listOf(Color(0xFF7CF7D4), Color(0xFF5B8CFF))))
+            drawLine(
+                color = Color(0xFF0A1030),
+                start = Offset(w * 0.31f, h * 0.52f),
+                end = Offset(w * 0.46f, h * 0.67f),
+                strokeWidth = w * 0.1f,
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = Color(0xFF0A1030),
+                start = Offset(w * 0.46f, h * 0.67f),
+                end = Offset(w * 0.71f, h * 0.38f),
+                strokeWidth = w * 0.1f,
+                cap = StrokeCap.Round,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Text("Mike VPN", color = Ink.Primary, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp)
+    }
+}
+
+@Composable
+private fun StatusHeadline(state: VpnUiState) {
+    val (title, subtitle) = when (state.phase) {
+        VpnPhase.DISCONNECTED -> "Не защищено" to "Нажмите кнопку — остальное мы сделаем сами"
+        VpnPhase.CONNECTING -> "Подключаем…" to (state.step ?: "Подготовка")
+        VpnPhase.CONNECTED -> "Вы под защитой" to "Трафик идёт через проверенный сервер"
+        VpnPhase.ERROR -> "Не получилось" to "Нажмите кнопку, чтобы попробовать снова"
+    }
+    Crossfade(targetState = title to subtitle, animationSpec = tween(350), label = "headline") { (t, s) ->
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(t, color = Ink.Primary, fontSize = 30.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(6.dp))
+            Text(s, color = Ink.Secondary, fontSize = 14.sp, textAlign = TextAlign.Center, lineHeight = 19.sp)
+        }
+    }
+}
+
+@Composable
+private fun PowerButton(phase: VpnPhase, accent: Color, onClick: () -> Unit) {
+    val transition = rememberInfiniteTransition(label = "button")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(if (phase == VpnPhase.CONNECTING) 1400 else 2800, easing = LinearEasing), RepeatMode.Restart),
+        label = "pulse",
+    )
+    val spin by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing), RepeatMode.Restart),
+        label = "spin",
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (phase == VpnPhase.CONNECTED) 1.03f else 1f,
+        animationSpec = spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow),
+        label = "scale",
+    )
+    val description = when (phase) {
+        VpnPhase.CONNECTED, VpnPhase.CONNECTING -> "Отключить"
+        VpnPhase.ERROR -> "Повторить подключение"
+        VpnPhase.DISCONNECTED -> "Подключиться"
+    }
+    val ringsActive = phase == VpnPhase.CONNECTING || phase == VpnPhase.CONNECTED
+
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .size(264.dp)
+                .scale(scale)
+                .semantics {
+                    contentDescription = description
+                    role = Role.Button
+                }
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val c = center
+                val r = size.minDimension / 2f
+                if (ringsActive) {
+                    for (i in 0..2) {
+                        val t = (pulse + i / 3f) % 1f
+                        drawCircle(
+                            color = accent.copy(alpha = (1f - t) * 0.32f),
+                            radius = r * 0.56f + r * 0.44f * t,
+                            center = c,
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                    }
+                } else {
+                    drawCircle(accent.copy(alpha = 0.10f), radius = r * 0.78f, center = c, style = Stroke(1.5.dp.toPx()))
+                    drawCircle(accent.copy(alpha = 0.06f), radius = r * 0.94f, center = c, style = Stroke(1.5.dp.toPx()))
+                }
+                // glow
+                drawCircle(
+                    brush = Brush.radialGradient(listOf(accent.copy(alpha = 0.45f), Color.Transparent), center = c, radius = r * 0.78f),
+                    radius = r * 0.78f,
+                    center = c,
+                )
+                // body
+                val body = r * 0.5f
+                drawCircle(
+                    brush = Brush.verticalGradient(listOf(Color(0xFF1B2551), Color(0xFF0C1230)), startY = c.y - body, endY = c.y + body),
+                    radius = body,
+                    center = c,
+                )
+                drawCircle(accent, radius = body, center = c, style = Stroke(width = 3.dp.toPx()))
+                if (phase == VpnPhase.CONNECTING) {
+                    drawArc(
+                        color = accent,
+                        startAngle = spin,
+                        sweepAngle = 110f,
+                        useCenter = false,
+                        topLeft = Offset(c.x - body - 9.dp.toPx(), c.y - body - 9.dp.toPx()),
+                        size = Size((body + 9.dp.toPx()) * 2f, (body + 9.dp.toPx()) * 2f),
+                        style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
+                    )
+                }
+                // power glyph
+                val ir = body * 0.42f
+                val stroke = Stroke(width = body * 0.13f, cap = StrokeCap.Round)
+                drawArc(
+                    color = accent,
+                    startAngle = -55f,
+                    sweepAngle = 290f,
+                    useCenter = false,
+                    topLeft = Offset(c.x - ir, c.y - ir),
+                    size = Size(ir * 2f, ir * 2f),
+                    style = stroke,
+                )
+                drawLine(
+                    color = accent,
+                    start = Offset(c.x, c.y - ir * 1.2f),
+                    end = Offset(c.x, c.y - ir * 0.1f),
+                    strokeWidth = body * 0.13f,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+        Text(
+            text = when (phase) {
+                VpnPhase.DISCONNECTED -> "Подключиться"
+                VpnPhase.CONNECTING -> "Отмена"
+                VpnPhase.CONNECTED -> "Отключить"
+                VpnPhase.ERROR -> "Повторить"
+            },
+            color = accent,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.2.sp,
+        )
+    }
+}
+
+@Composable
+private fun StatusDetails(state: VpnUiState, accent: Color) {
+    Box(modifier = Modifier.fillMaxWidth().height(84.dp), contentAlignment = Alignment.TopCenter) {
+        when (state.phase) {
+            VpnPhase.CONNECTING -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                LinearProgressIndicator(
+                    modifier = Modifier.width(200.dp).height(4.dp),
+                    color = accent,
+                    trackColor = accent.copy(alpha = 0.16f),
+                )
+                Spacer(Modifier.height(12.dp))
+                if (state.totalServers > 0) {
+                    Text(
+                        "Найдено доступных: ${state.reachableServers} · проверено: ${state.probedServers}",
+                        color = Ink.Secondary,
+                        fontSize = 13.sp,
+                    )
+                }
+            }
+            VpnPhase.CONNECTED -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                ConnectionTimer(state.connectedAtMillis)
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(50))
+                        .background(accent.copy(alpha = 0.08f), RoundedCornerShape(50))
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(7.dp).background(accent, CircleShape))
+                    Spacer(Modifier.width(8.dp))
+                    val ping = state.latencyMs?.let { " · $it мс" }.orEmpty()
+                    Text("${state.profileName ?: "Сервер"}$ping", color = Ink.Primary, fontSize = 13.sp, maxLines = 1)
+                }
+            }
+            VpnPhase.ERROR -> Text(
+                state.message ?: "Попробуйте ещё раз",
+                color = Accent.Error,
+                fontSize = 13.sp,
+                textAlign = TextAlign.Center,
+                lineHeight = 18.sp,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+            VpnPhase.DISCONNECTED -> Unit
+        }
+    }
+}
+
+@Composable
+private fun ConnectionTimer(connectedAt: Long?) {
+    var elapsed by remember(connectedAt) { mutableLongStateOf(0L) }
+    LaunchedEffect(connectedAt) {
+        while (connectedAt != null) {
+            elapsed = ((System.currentTimeMillis() - connectedAt) / 1000L).coerceAtLeast(0L)
+            delay(500)
+        }
+    }
+    val h = elapsed / 3600
+    val m = (elapsed % 3600) / 60
+    val s = elapsed % 60
+    Text(
+        text = "%02d:%02d:%02d".format(h, m, s),
+        color = Ink.Primary,
+        fontSize = 34.sp,
+        fontWeight = FontWeight.Light,
+        fontFamily = FontFamily.Monospace,
+        letterSpacing = 2.sp,
+    )
+}
+
+@Composable
+private fun AdBlockRow(enabled: Boolean, onChange: (Boolean) -> Unit, accent: Color) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
+            .background(Color.White.copy(alpha = 0.04f), RoundedCornerShape(18.dp))
+            .clickable { onChange(!enabled) }
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Блокировка рекламы", color = Ink.Primary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text("Применится при следующем подключении", color = Ink.Muted, fontSize = 12.sp)
+        }
+        Switch(
+            checked = enabled,
+            onCheckedChange = onChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF071A13),
+                checkedTrackColor = accent,
+                uncheckedThumbColor = Ink.Secondary,
+                uncheckedTrackColor = Color.White.copy(alpha = 0.08f),
+                uncheckedBorderColor = Color.White.copy(alpha = 0.16f),
+            ),
+        )
+    }
+}
+
+private fun startAutoConnect(context: Context) {
+    ContextCompat.startForegroundService(
+        context,
+        Intent(context, MikeVpnService::class.java).setAction(MikeVpnService.ACTION_AUTO_CONNECT),
+    )
+}

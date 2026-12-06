@@ -1,0 +1,75 @@
+package com.mikevpn.client.autoconnect
+
+import com.mikevpn.client.engine.XrayConfigBuilder
+import com.mikevpn.client.profile.VlessUriParser
+import com.google.gson.JsonParser
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.io.File
+import java.util.Random
+
+class FeedParserTest {
+    private val uuid1 = "9548ef84-b54d-41dc-b17c-9da21d52ba82"
+    private val uuid2 = "2b2b2696-a761-4021-9c5a-aaaaaaaaaaaa"
+
+    private fun reality(host: String, id: String) =
+        "vless://$id@$host:443?security=reality&type=tcp&sni=site.example&pbk=KEY&fp=chrome&flow=xtls-rprx-vision#n-$host"
+
+    private fun feed(vararg nodes: Pair<Int, String>): String {
+        val items = nodes.joinToString(",") { (tier, uri) -> """{"tier":$tier,"uri":"$uri"}""" }
+        return """{"schema_version":3,"nodes":[$items]}"""
+    }
+
+    @Test
+    fun `parses tls and reality, drops plain none and duplicates`() {
+        val body = feed(
+            0 to reality("1.1.1.1", uuid1),
+            0 to reality("1.1.1.1", uuid1),
+            1 to "vless://$uuid2@2.2.2.2:443?security=tls&type=ws&sni=a.example&path=%2F#tls",
+            1 to "vless://$uuid2@3.3.3.3:80?security=none&type=tcp#plain",
+            1 to "not a link",
+        )
+        val result = FeedParser.parse(body)
+        assertEquals(2, result.size)
+        assertEquals(setOf("1.1.1.1", "2.2.2.2"), result.map { it.profile.server }.toSet())
+    }
+
+    @Test
+    fun `rejects unknown schema`() {
+        org.junit.jupiter.api.assertThrows<IllegalArgumentException> { FeedParser.parse("""{"schema_version":2,"nodes":[]}""") }
+    }
+
+    @Test
+    fun `order puts verified links first, then lower tiers, and drops failed ones`() {
+        val a = Candidate(VlessUriParser.parse(reality("10.0.0.1", uuid1)), tier = 2)
+        val b = Candidate(VlessUriParser.parse(reality("10.0.0.2", uuid1)), tier = 0)
+        val c = Candidate(VlessUriParser.parse(reality("10.0.0.3", uuid1)), tier = 1)
+        val d = Candidate(VlessUriParser.parse(reality("10.0.0.4", uuid1)), tier = 0)
+        val ordered = FeedParser.order(
+            candidates = listOf(a, b, c, d),
+            preferred = listOf(c.profile),
+            excluded = setOf(FeedParser.identity(d.profile)),
+            random = Random(1),
+        )
+        assertEquals(listOf("10.0.0.3", "10.0.0.2", "10.0.0.1"), ordered.map { it.profile.server })
+    }
+
+    @Test
+    fun `probe config contains exactly the proxy outbound`() {
+        val profile = VlessUriParser.parse(reality("10.0.0.1", uuid1))
+        val config = JsonParser.parseString(XrayConfigBuilder.buildProbeConfig(profile)).asJsonObject
+        val outbounds = config.getAsJsonArray("outbounds")
+        assertEquals(1, outbounds.size())
+        assertEquals("proxy", outbounds[0].asJsonObject.get("tag").asString)
+        assertFalse(config.has("inbounds"))
+    }
+
+    @Test
+    fun `bundled offline snapshot is valid and large enough`() {
+        val file = File("src/main/assets/seed_nodes.json")
+        assertTrue(file.isFile)
+        assertTrue(FeedParser.parse(file.readText()).size >= 50)
+    }
+}
