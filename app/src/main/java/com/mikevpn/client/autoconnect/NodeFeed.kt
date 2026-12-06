@@ -5,6 +5,7 @@ import com.mikevpn.client.data.CommunityFeedRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -34,8 +35,11 @@ internal class NodeFeed(context: Context) {
 
     private suspend fun liveFeed(): Result? = coroutineScope {
         val answers = Channel<Pair<String, List<Candidate>>?>(MIRRORS.size)
-        MIRRORS.forEach { url ->
+        MIRRORS.forEachIndexed { index, url ->
             launch(Dispatchers.IO) {
+                // The primary (raw.githubusercontent) is always fresher than the CDN mirrors, which may
+                // serve a cached copy for hours. Mirrors only start if the primary is slow or down.
+                if (index > 0) delay(MIRROR_DELAY_MS)
                 val body = runCatching { download(url) }.getOrNull()
                 val parsed = body?.let { text -> runCatching { FeedParser.parse(text) }.getOrNull() }
                 answers.send(if (body != null && !parsed.isNullOrEmpty()) body to parsed else null)
@@ -81,7 +85,7 @@ internal class NodeFeed(context: Context) {
         connection.readTimeout = READ_TIMEOUT_MS
         connection.instanceFollowRedirects = true
         connection.setRequestProperty("Accept", "application/json")
-        connection.setRequestProperty("User-Agent", "MikeVPN-Android/3.1")
+        connection.setRequestProperty("User-Agent", "MikeVPN-Android/3.2")
         try {
             check(connection.responseCode == HttpURLConnection.HTTP_OK) { "feed unavailable" }
             check(connection.url.protocol.equals("https", ignoreCase = true)) { "unsafe redirect" }
@@ -109,6 +113,7 @@ internal class NodeFeed(context: Context) {
             "https://cdn.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
             "https://fastly.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
         )
+        private const val MIRROR_DELAY_MS = 2_500L
         private const val SEED_ASSET = "seed_nodes.json"
         private const val CONNECT_TIMEOUT_MS = 6_000
         private const val READ_TIMEOUT_MS = 10_000

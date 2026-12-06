@@ -1,0 +1,82 @@
+name: Build Mike VPN APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "releases/**"
+      - "*.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-37 build-tools;37.0.0"
+
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Restore release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.MIKEVPN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/mike-release.jks"
+            echo "MIKEVPN_STORE_FILE=$RUNNER_TEMP/mike-release.jks" >> "$GITHUB_ENV"
+            echo "Release keystore restored"
+          else
+            echo "::warning::No release keystore secret; falling back to the debug certificate"
+          fi
+
+      - name: Unit tests, admin debug and consumer release APK
+        env:
+          MIKEVPN_STORE_PASSWORD: ${{ secrets.MIKEVPN_STORE_PASSWORD }}
+          MIKEVPN_KEY_ALIAS: ${{ secrets.MIKEVPN_KEY_ALIAS }}
+          MIKEVPN_KEY_PASSWORD: ${{ secrets.MIKEVPN_KEY_PASSWORD }}
+        run: |
+          ./gradlew --no-daemon --max-workers=2 \
+            :app:testAdminDebugUnitTest \
+            :app:assembleAdminDebug \
+            :app:assembleConsumerRelease
+
+      - name: Collect APKs
+        run: |
+          VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          mkdir -p dist
+          cp app/build/outputs/apk/consumer/release/*.apk "dist/MikeVPN-${VERSION}.apk"
+          cp app/build/outputs/apk/admin/debug/*.apk "dist/MikeVPN-${VERSION}-admin-debug.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MikeVPN-${{ env.VERSION }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VERSION}"
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" dist/* --title "Mike VPN ${VERSION}" \
+            --notes "Одна кнопка «Подключиться». Приложение само загружает проверенный список серверов и локально находит рабочий ключ." \
+            --target "${GITHUB_SHA}"

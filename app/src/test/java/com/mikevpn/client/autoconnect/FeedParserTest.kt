@@ -72,4 +72,18 @@ class FeedParserTest {
         assertTrue(file.isFile)
         assertTrue(FeedParser.parse(file.readText()).size >= 50)
     }
+
+    @Test
+    fun `feed verified links are probed first, fastest group first`() {
+        val body = """{"schema_version":3,"nodes":[
+            {"tier":0,"uri":"${reality("1.1.1.1", uuid1)}"},
+            {"tier":1,"verified":true,"latency_ms":900,"uri":"${reality("2.2.2.2", uuid1)}"},
+            {"tier":1,"verified":true,"latency_ms":80,"uri":"${reality("3.3.3.3", uuid1)}"}
+        ]}"""
+        val ordered = FeedParser.order(FeedParser.parse(body), emptyList(), emptySet(), Random(1))
+        assertEquals(3, ordered.size)
+        assertTrue(ordered[0].verified && ordered[1].verified)
+        assertFalse(ordered[2].verified)
+        assertEquals("1.1.1.1", ordered[2].profile.server)
+    }
 }

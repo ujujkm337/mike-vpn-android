@@ -21,6 +21,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import libv2ray.Libv2ray
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -83,7 +84,7 @@ internal class NodeFinder(context: Context) {
     ): VlessProfile {
         val probeRunner = ProbeRunner(pool)
 
-        // Stage 1 - links that worked before.
+        // Stage 1 - links that worked on this phone before.
         val preferredIds = preferred.map(FeedParser::identity).toSet()
         val head = ordered.filter { FeedParser.identity(it.profile) in preferredIds }
         if (head.isNotEmpty()) {
@@ -96,72 +97,140 @@ internal class NodeFinder(context: Context) {
             }
         }
 
-        // Stage 2 - broad search.
         val rest = ordered.filter { FeedParser.identity(it.profile) !in preferredIds }
         if (rest.isEmpty()) throw NoServerFoundException("Нет подходящих серверов. Попробуйте ещё раз.")
         val total = rest.size
-        val tcpDone = AtomicInteger(0)
         val reachableCount = AtomicInteger(0)
         val probedCount = AtomicInteger(0)
+        val slowQueue = ConcurrentLinkedQueue<Candidate>()
         fun report(message: String) = onProgress(
             SearchProgress(message, reachableCount.get(), probedCount.get(), total),
         )
+
+        // Stage 2 - links the feed indexer already pushed real HTTPS traffic through (fastest first).
+        // They skip the TCP filter: a single probe is as cheap as the filter itself.
+        val proven = rest.filter { it.verified }.take(PROVEN_LIMIT)
+        if (proven.isNotEmpty()) {
+            report("Проверяем подтверждённые серверы")
+            val found = withTimeoutOrNull(PROVEN_BUDGET_MS) {
+                runPool(proven, probeRunner, dispatcher, WORKERS, relaxed = false, slowQueue) { ok ->
+                    probedCount.incrementAndGet()
+                    if (!ok) report("Проверяем подтверждённые серверы")
+                }
+            }
+            if (found != null) return found
+        }
+
+        // Stage 3 - broad search: TCP filter (fastest answer first) feeding the worker pool.
+        val others = rest.filter { !it.verified }
         report("Ищем рабочий сервер")
+        var winner: VlessProfile? = null
+        if (others.isNotEmpty()) {
+            winner = withTimeoutOrNull(SEARCH_BUDGET_MS) {
+                coroutineScope {
+                    val reachable = Channel<Candidate>(Channel.UNLIMITED)
+                    val result = CompletableDeferred<VlessProfile?>()
 
-        val winner = withTimeoutOrNull(SEARCH_BUDGET_MS) {
-            coroutineScope {
-                val reachable = Channel<Candidate>(Channel.UNLIMITED)
-                val result = CompletableDeferred<VlessProfile?>()
-
-                launch(dispatcher) {
-                    val gate = Semaphore(TCP_PARALLELISM)
-                    coroutineScope {
-                        rest.forEach { candidate ->
-                            launch(dispatcher) {
-                                gate.withPermit {
-                                    val ok = isTcpReachable(candidate.profile, pool)
-                                    tcpDone.incrementAndGet()
-                                    if (ok) {
-                                        reachableCount.incrementAndGet()
-                                        reachable.send(candidate)
+                    launch(dispatcher) {
+                        val gate = Semaphore(TCP_PARALLELISM)
+                        coroutineScope {
+                            others.forEach { candidate ->
+                                launch(dispatcher) {
+                                    gate.withPermit {
+                                        val ok = isTcpReachable(candidate.profile, pool)
+                                        if (ok) {
+                                            reachableCount.incrementAndGet()
+                                            reachable.send(candidate)
+                                        }
                                     }
                                 }
                             }
                         }
+                        reachable.close()
                     }
-                    reachable.close()
-                }
 
-                val workers = List(WORKERS) {
-                    launch(dispatcher) {
-                        for (candidate in reachable) {
-                            if (result.isCompleted) break
-                            val ok = probeRunner.probe(candidate.profile)
-                            probedCount.incrementAndGet()
-                            report("Проверяем серверы")
-                            if (ok) {
-                                result.complete(candidate.profile)
-                                break
+                    val workers = List(WORKERS) {
+                        launch(dispatcher) {
+                            for (candidate in reachable) {
+                                if (result.isCompleted) break
+                                val verdict = probeRunner.probe(candidate.profile, relaxed = false)
+                                probedCount.incrementAndGet()
+                                report("Проверяем серверы")
+                                if (verdict == Verdict.OK) {
+                                    result.complete(candidate.profile)
+                                    break
+                                }
+                                if (verdict == Verdict.SLOW) slowQueue.add(candidate)
                             }
                         }
                     }
+                    launch(dispatcher) {
+                        workers.joinAll()
+                        result.complete(null)
+                    }
+                    val found = result.await()
+                    coroutineContext.cancelChildren()
+                    found
                 }
-                launch(dispatcher) {
-                    workers.joinAll()
-                    result.complete(null)
-                }
-                val found = result.await()
-                coroutineContext.cancelChildren()
-                found
             }
         }
-        return winner ?: throw NoServerFoundException(
-            if (reachableCount.get() == 0) {
+        if (winner != null) return winner
+
+        // Stage 4 - last chance: slow-but-alive servers get longer timeouts and a single success is
+        // enough. The running tunnel is verified again afterwards, so a weak pick is still safe.
+        val slow = slowQueue.toList().take(RELAXED_LIMIT)
+        if (slow.isNotEmpty()) {
+            report("Проверяем медленные серверы")
+            val found = withTimeoutOrNull(RELAXED_BUDGET_MS) {
+                runPool(slow, probeRunner, dispatcher, WORKERS, relaxed = true, null) { _ ->
+                    probedCount.incrementAndGet()
+                    report("Проверяем медленные серверы")
+                }
+            }
+            if (found != null) return found
+        }
+        throw NoServerFoundException(
+            if (reachableCount.get() == 0 && proven.isEmpty()) {
                 "Нет связи с серверами. Проверьте интернет и попробуйте ещё раз."
             } else {
-                "Сейчас не нашлось рабочего сервера. Нажмите ещё раз - список обновляется постоянно."
+                "Сейчас не нашлось рабочего сервера. Нажмите ещё раз - список обновляется каждые полчаса."
             },
         )
+    }
+
+    /** Probes [candidates] in order with [parallelism] workers; returns the first accepted profile. */
+    private suspend fun runPool(
+        candidates: List<Candidate>,
+        runner: ProbeRunner,
+        dispatcher: CoroutineDispatcher,
+        parallelism: Int,
+        relaxed: Boolean,
+        slowSink: ConcurrentLinkedQueue<Candidate>?,
+        onDone: (Boolean) -> Unit,
+    ): VlessProfile? = coroutineScope {
+        val result = CompletableDeferred<VlessProfile?>()
+        val queue = ConcurrentLinkedQueue(candidates)
+        val workers = List(parallelism) {
+            launch(dispatcher) {
+                while (!result.isCompleted) {
+                    val candidate = queue.poll() ?: break
+                    val verdict = runner.probe(candidate.profile, relaxed)
+                    onDone(verdict == Verdict.OK)
+                    if (verdict == Verdict.OK) {
+                        result.complete(candidate.profile)
+                        break
+                    }
+                    if (verdict == Verdict.SLOW) slowSink?.add(candidate)
+                }
+            }
+        }
+        launch(dispatcher) {
+            workers.joinAll()
+            result.complete(null)
+        }
+        val found = result.await()
+        coroutineContext.cancelChildren()
+        found
     }
 
     private suspend fun firstVerified(
@@ -174,7 +243,8 @@ internal class NodeFinder(context: Context) {
         val remaining = AtomicInteger(profiles.size)
         profiles.forEach { profile ->
             launch {
-                val ok = gate.withPermit { if (result.isCompleted) false else runner.probe(profile) }
+                // Links that worked before get the patient treatment: one success is enough.
+                val ok = gate.withPermit { if (result.isCompleted) false else runner.probe(profile, relaxed = true) == Verdict.OK }
                 if (ok) result.complete(profile)
                 if (remaining.decrementAndGet() == 0) result.complete(null)
             }
@@ -206,6 +276,8 @@ internal class NodeFinder(context: Context) {
         return withTimeoutOrNull(TCP_TIMEOUT_MS + 1_500L) { answer.await() } ?: false
     }
 
+    internal enum class Verdict { OK, SLOW, DEAD }
+
     /**
      * Runs Libv2ray.measureOutboundDelay on a detached thread so a hung server can be abandoned
      * after a timeout without blocking the search (the native call itself cannot be interrupted).
@@ -217,22 +289,37 @@ internal class NodeFinder(context: Context) {
             data object Refused : Outcome
         }
 
-        suspend fun probe(profile: VlessProfile): Boolean {
-            val config = runCatching { XrayConfigBuilder.buildProbeConfig(profile) }.getOrNull() ?: return false
+        /**
+         * Strict mode needs two different HTTPS endpoints to answer. Relaxed mode (slow servers, links
+         * that worked before) uses longer timeouts and accepts a single answer.
+         * SLOW = alive but unproven (timeouts or one answer); DEAD = refused/failed outright.
+         */
+        suspend fun probe(profile: VlessProfile, relaxed: Boolean): Verdict {
+            val config = runCatching { XrayConfigBuilder.buildProbeConfig(profile) }.getOrNull() ?: return Verdict.DEAD
+            val required = if (relaxed) 1 else REQUIRED_SUCCESSES
             var successes = 0
             var failures = 0
+            var slow = false
             for ((index, url) in PROBE_URLS.withIndex()) {
-                val timeout = if (index == 0) FIRST_PROBE_TIMEOUT_MS else NEXT_PROBE_TIMEOUT_MS
+                val timeout = when {
+                    relaxed -> RELAXED_PROBE_TIMEOUT_MS
+                    index == 0 -> FIRST_PROBE_TIMEOUT_MS
+                    else -> NEXT_PROBE_TIMEOUT_MS
+                }
                 when (measure(config, url, timeout)) {
                     Outcome.Success -> successes++
-                    // A server that hangs on the first request is dead for our purposes.
-                    Outcome.Hung -> if (index == 0) return false else failures++
+                    Outcome.Hung -> {
+                        slow = true
+                        failures++
+                        // A server that hangs on the very first strict request is too slow for now.
+                        if (index == 0 && !relaxed) return Verdict.SLOW
+                    }
                     Outcome.Refused -> failures++
                 }
-                if (successes >= REQUIRED_SUCCESSES) return true
-                if (failures >= 2) return false
+                if (successes >= required) return Verdict.OK
+                if (failures > PROBE_URLS.size - required) break
             }
-            return false
+            return if (slow || successes > 0) Verdict.SLOW else Verdict.DEAD
         }
 
         private suspend fun measure(config: String, url: String, timeoutMs: Long): Outcome {
@@ -260,11 +347,16 @@ internal class NodeFinder(context: Context) {
             "https://www.msftconnecttest.com/connecttest.txt",
         )
         private const val REQUIRED_SUCCESSES = 2
-        private const val WORKERS = 8
-        private const val TCP_PARALLELISM = 64
-        private const val TCP_TIMEOUT_MS = 2_500
-        private const val FIRST_PROBE_TIMEOUT_MS = 6_000L
-        private const val NEXT_PROBE_TIMEOUT_MS = 5_000L
-        private const val SEARCH_BUDGET_MS = 55_000L
+        private const val WORKERS = 12
+        private const val TCP_PARALLELISM = 96
+        private const val TCP_TIMEOUT_MS = 3_500
+        private const val FIRST_PROBE_TIMEOUT_MS = 8_000L
+        private const val NEXT_PROBE_TIMEOUT_MS = 6_000L
+        private const val RELAXED_PROBE_TIMEOUT_MS = 12_000L
+        private const val PROVEN_LIMIT = 80
+        private const val PROVEN_BUDGET_MS = 30_000L
+        private const val SEARCH_BUDGET_MS = 60_000L
+        private const val RELAXED_LIMIT = 40
+        private const val RELAXED_BUDGET_MS = 35_000L
     }
 }
