@@ -8,6 +8,8 @@ internal enum class VpnPhase { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
 internal data class VpnUiState(
     val phase: VpnPhase = VpnPhase.DISCONNECTED,
     val profileName: String? = null,
+    /** Opaque non-sensitive digest matching VerifiedServerStore; never a URI, IP or UUID. */
+    val activeServerId: String? = null,
     val message: String? = null,
     val blockedDomainCount: Int? = null,
     val blocklistStale: Boolean? = null,
@@ -18,6 +20,8 @@ internal data class VpnUiState(
     val reachableServers: Int = 0,
     val probedServers: Int = 0,
     val totalServers: Int = 0,
+    /** How many verified working servers have already been discovered during this connect attempt. */
+    val foundServers: Int = 0,
     /** Wall-clock time the current tunnel was verified, for the connection timer. */
     val connectedAtMillis: Long? = null,
     /** Round-trip time of the last verified request through the tunnel. */

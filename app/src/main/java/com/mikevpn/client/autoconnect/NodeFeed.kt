@@ -145,14 +145,15 @@ internal class NodeFeed(context: Context) {
     companion object {
         private val MIRRORS = listOf(
             CommunityFeedRepository.FEED_URL,
+            "https://raw.githack.com/ujujkm337/mike-vpn-vless-index/main/vless_feed/public/nodes.json",
             "https://cdn.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
             "https://gcore.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
             "https://fastly.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
         )
-        private const val MIRROR_DELAY_MS = 2_500L
+        private const val MIRROR_DELAY_MS = 2_000L
         private const val SEED_ASSET = "seed_nodes.json"
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 14_000
-        private const val MAX_FEED_BYTES = 8 * 1024 * 1024
+        private const val MAX_FEED_BYTES = 12 * 1024 * 1024
     }
 }

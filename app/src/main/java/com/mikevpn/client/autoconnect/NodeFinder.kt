@@ -30,6 +30,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /** Live progress of the search, shown by the UI. Never contains links, UUIDs or addresses. */
 internal data class SearchProgress(
@@ -37,6 +38,16 @@ internal data class SearchProgress(
     val reachable: Int = 0,
     val probed: Int = 0,
     val total: Int = 0,
+    val foundCount: Int = 0,
+)
+
+/** Outcome of a full multi-server discovery scan. */
+internal data class ScanSummary(
+    val reachable: Int,
+    val probed: Int,
+    val total: Int,
+    val foundCount: Int,
+    val errorMessage: String? = null,
 )
 
 /** Verified candidate together with the exact IP and HTTPS endpoint that succeeded on this phone. */
@@ -132,6 +143,98 @@ internal class NodeFinder(context: Context) {
         }
     }
 
+    /**
+     * Collects working servers up to [targetCount] into [VerifiedServerStore], ordered live by
+     * measured HTTPS latency. Also re-verifies previously saved working links first.
+     */
+    suspend fun scanWorking(
+        targetCount: Int = DEFAULT_SCAN_TARGET,
+        excluded: Set<String> = emptySet(),
+        onProgress: (SearchProgress) -> Unit,
+    ): ScanSummary {
+        onProgress(SearchProgress("Загружаем свежий список серверов"))
+        val loaded = feed.load()
+        if (loaded.candidates.isEmpty()) {
+            return ScanSummary(0, 0, 0, 0, "Не удалось получить список серверов. Проверьте интернет.")
+        }
+        val preferred = vault.goodUris().mapNotNull { runCatching { VlessUriParser.parse(it) }.getOrNull() }
+        val ordered = FeedParser.order(loaded.candidates, preferred, excluded)
+        if (ordered.isEmpty()) {
+            return ScanSummary(0, 0, 0, 0, "Нет доступных серверов для проверки.")
+        }
+
+        CoreEnv.ensureInitialised(appContext)
+        return withPools { tcpPool, nativePool, dispatcher ->
+            val stats = ProbeStats(loaded.source, ordered.size)
+            val runner = ProbeRunner(nativePool, Semaphore(MAX_INFLIGHT_NATIVE), stats)
+            val foundIds = ConcurrentHashMap.newKeySet<String>()
+            val stopSignal = CompletableDeferred<Unit>()
+            val bestLatency = AtomicInteger(Int.MAX_VALUE)
+
+            fun recordHit(candidate: Candidate, node: FoundNode) {
+                val id = VerifiedServerStore.idFor(node.profile)
+                val isNew = foundIds.add(id)
+                val ruFlag = candidate.ruSni || candidate.whitelist
+                VerifiedServerStore.upsert(node, isRuWhitelist = ruFlag)
+                vault.rememberGoodUri(node.profile.originalUri)
+                val lat = node.latencyMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                bestLatency.accumulateAndGet(lat) { cur, next -> if (next < cur) next else cur }
+                if (isNew && foundIds.size >= targetCount) {
+                    stopSignal.complete(Unit)
+                }
+            }
+
+            fun report(base: String) {
+                val count = foundIds.size
+                val msg = if (count > 0) {
+                    val best = bestLatency.get()
+                    "Найдено: $count · лучший $best мс"
+                } else {
+                    base
+                }
+                onProgress(SearchProgress(msg, stats.reachable.get(), stats.probed.get(), stats.total, count))
+            }
+
+            val preferredIds = preferred.map(FeedParser::identity).toSet()
+            val head = ordered.filter { FeedParser.identity(it.profile) in preferredIds }
+            val rest = ordered.filter { FeedParser.identity(it.profile) !in preferredIds }
+
+            if (head.isNotEmpty() && !stopSignal.isCompleted) {
+                report("Перепроверяем сохранённые серверы")
+                probePreferredAll(head, tcpPool, runner, dispatcher, stats, stopSignal, ::recordHit)
+                report("Ищем быстрые серверы")
+            }
+
+            if (rest.isNotEmpty() && !stopSignal.isCompleted) {
+                runPriorityPipeline(
+                    candidates = rest,
+                    tcpPool = tcpPool,
+                    runner = runner,
+                    dispatcher = dispatcher,
+                    stats = stats,
+                    stopSignal = stopSignal,
+                    budgetMs = SCAN_BUDGET_MS,
+                    onProgress = ::report,
+                    onHit = ::recordHit,
+                )
+            }
+
+            val totalFound = foundIds.size
+            if (totalFound > 0) {
+                VariantDiagnostics.searchInfo("Скан: найдено $totalFound (лучший ${bestLatency.get()} мс) · ${stats.summaryRu()}")
+            } else {
+                VariantDiagnostics.searchInfo("Скан: рабочих не найдено · ${stats.summaryRu()}")
+            }
+            ScanSummary(
+                reachable = stats.reachable.get(),
+                probed = stats.probed.get(),
+                total = stats.total,
+                foundCount = totalFound,
+                errorMessage = if (totalFound == 0) buildUserError(stats) else null,
+            )
+        }
+    }
+
     /** @param excluded link identities that already failed in this session. */
     suspend fun find(excluded: Set<String>, onProgress: (SearchProgress) -> Unit): FoundNode {
         onProgress(SearchProgress("Загружаем свежий список серверов"))
@@ -152,7 +255,18 @@ internal class NodeFinder(context: Context) {
         }
 
         CoreEnv.ensureInitialised(appContext)
+        return withPools { tcpPool, nativePool, dispatcher ->
+            search(ordered, preferred, loaded.source, tcpPool, nativePool, dispatcher, onProgress)
+        }
+    }
 
+    private suspend fun <T> withPools(
+        block: suspend (
+            tcpPool: java.util.concurrent.Executor,
+            nativePool: java.util.concurrent.Executor,
+            dispatcher: CoroutineDispatcher,
+        ) -> T,
+    ): T {
         val tcpPool = Executors.newFixedThreadPool(TCP_PARALLELISM) { task ->
             Thread(task, "mikevpn-tcp").apply { isDaemon = true }
         }
@@ -164,9 +278,7 @@ internal class NodeFinder(context: Context) {
         }
         val dispatcher = workerPool.asCoroutineDispatcher()
         return try {
-            withContext(dispatcher) {
-                search(ordered, preferred, loaded.source, tcpPool, nativePool, dispatcher, onProgress)
-            }
+            withContext(dispatcher) { block(tcpPool, nativePool, dispatcher) }
         } finally {
             tcpPool.shutdown()
             nativePool.shutdown()
@@ -188,42 +300,123 @@ internal class NodeFinder(context: Context) {
         val rest = ordered.filter { FeedParser.identity(it.profile) !in preferredIds }
         val stats = ProbeStats(feedSource, ordered.size)
         val runner = ProbeRunner(nativePool, Semaphore(MAX_INFLIGHT_NATIVE), stats)
+        val hitsLock = Any()
+        val foundIds = HashSet<String>()
+        var bestNode: FoundNode? = null
 
-        fun report(message: String) = onProgress(
-            SearchProgress(message, stats.reachable.get(), stats.probed.get(), stats.total),
-        )
+        fun currentBest(): FoundNode? = synchronized(hitsLock) { bestNode }
+        fun currentCount(): Int = synchronized(hitsLock) { foundIds.size }
 
-        // Stage 1 — previously working servers on this phone (fast parallel reconnect).
-        if (head.isNotEmpty()) {
-            report("Проверяем последний рабочий сервер")
-            val reconnected = probePreferred(head, tcpPool, runner, dispatcher, stats)
-            if (reconnected != null) {
-                VariantDiagnostics.searchInfo("Найден из сохранённых (${reconnected.latencyMs} мс)")
-                return reconnected
+        fun report(message: String) {
+            val best = currentBest()
+            val count = currentCount()
+            val display = if (best != null) {
+                "Найден (${best.latencyMs} мс) — ищем быстрее…"
+            } else {
+                message
             }
+            onProgress(SearchProgress(display, stats.reachable.get(), stats.probed.get(), stats.total, count))
+        }
+
+        // Stage 1 — previously working servers on this phone (parallel check; pick fastest!).
+        if (head.isNotEmpty()) {
+            report("Проверяем сохранённые рабочие серверы")
+            val prefStop = CompletableDeferred<Unit>()
+            probePreferredAll(head, tcpPool, runner, dispatcher, stats, prefStop) { candidate, node ->
+                VerifiedServerStore.upsert(node, isRuWhitelist = candidate.ruSni || candidate.whitelist)
+                vault.rememberGoodUri(node.profile.originalUri)
+                synchronized(hitsLock) {
+                    foundIds.add(VerifiedServerStore.idFor(node.profile))
+                    val prev = bestNode
+                    if (prev == null || node.latencyMs < prev.latencyMs) bestNode = node
+                }
+            }
+            // Forget only saved links that failed this parallel check.
+            val aliveIds = synchronized(hitsLock) { foundIds.toSet() }
             head.forEach { candidate ->
-                val stored = preferred.firstOrNull { FeedParser.identity(it) == FeedParser.identity(candidate.profile) }
-                if (stored != null) vault.forgetGoodUri(stored.originalUri)
+                if (VerifiedServerStore.idFor(candidate.profile) !in aliveIds) {
+                    val stored = preferred.firstOrNull { FeedParser.identity(it) == FeedParser.identity(candidate.profile) }
+                    if (stored != null) vault.forgetGoodUri(stored.originalUri)
+                }
+            }
+            val prefBest = currentBest()
+            if (prefBest != null && prefBest.latencyMs <= ACCEPTABLE_MS) {
+                VariantDiagnostics.searchInfo("Найден быстрый из сохранённых (${prefBest.latencyMs} мс)")
+                return prefBest
             }
         }
 
-        if (rest.isEmpty()) throw NoServerFoundException("Нет подходящих серверов. Попробуйте ещё раз.")
+        val fallbackFromPreferred = currentBest()
+        if (rest.isEmpty()) {
+            if (fallbackFromPreferred != null) return fallbackFromPreferred
+            throw NoServerFoundException("Нет подходящих серверов. Попробуйте ещё раз.")
+        }
 
-        // Stage 2 — unified priority-ordered TCP -> Xray pipeline across ALL remaining candidates.
-        // Fast-SYN-ACK Cloudflare edges never overtake RU-SNI / whitelist / Reality nodes, and
-        // slow Go probes that succeed past SOFT_PROBE_TIMEOUT_MS still win via `result`.
-        report("Ищем рабочий сервер")
-        val found = runPrioritySearch(
-            candidates = rest,
-            tcpPool = tcpPool,
-            runner = runner,
-            dispatcher = dispatcher,
-            stats = stats,
-            onProgress = ::report,
+        // Stage 2 — unified priority-ordered TCP -> Xray pipeline with smart speed race.
+        // Instead of immediately connecting to a 5000 ms first hit, keep racing briefly to pick
+        // the lowest-latency working server and populate VerifiedServerStore for user choice.
+        report("Ищем быстрый рабочий сервер")
+        val stopSignal = CompletableDeferred<Unit>()
+        val deadlineAtMs = AtomicLong(
+            if (fallbackFromPreferred != null) System.currentTimeMillis() + SLOW_GRACE_MS else Long.MAX_VALUE,
         )
-        if (found != null) {
-            VariantDiagnostics.searchInfo("Найден сервер (${found.latencyMs} мс) · ${stats.summaryRu()}")
-            return found
+
+        fun tightenDeadline(targetMs: Long) {
+            deadlineAtMs.accumulateAndGet(targetMs) { cur, next -> if (next < cur) next else cur }
+        }
+
+        coroutineScope {
+            val watcher = launch(dispatcher) {
+                while (!stopSignal.isCompleted) {
+                    if (System.currentTimeMillis() >= deadlineAtMs.get()) {
+                        stopSignal.complete(Unit)
+                        break
+                    }
+                    delay(150L)
+                }
+            }
+            try {
+                runPriorityPipeline(
+                    candidates = rest,
+                    tcpPool = tcpPool,
+                    runner = runner,
+                    dispatcher = dispatcher,
+                    stats = stats,
+                    stopSignal = stopSignal,
+                    budgetMs = SEARCH_BUDGET_MS,
+                    onProgress = ::report,
+                    onHit = { candidate, node ->
+                        VerifiedServerStore.upsert(node, isRuWhitelist = candidate.ruSni || candidate.whitelist)
+                        vault.rememberGoodUri(node.profile.originalUri)
+                        val now = System.currentTimeMillis()
+                        val (count, bestLat) = synchronized(hitsLock) {
+                            foundIds.add(VerifiedServerStore.idFor(node.profile))
+                            val prev = bestNode
+                            if (prev == null || node.latencyMs < prev.latencyMs) bestNode = node
+                            foundIds.size to (bestNode?.latencyMs ?: node.latencyMs)
+                        }
+                        when {
+                            bestLat <= FAST_ENOUGH_MS -> tightenDeadline(now + FAST_GRACE_MS)
+                            bestLat <= ACCEPTABLE_MS -> tightenDeadline(now + GOOD_GRACE_MS)
+                            else -> tightenDeadline(now + SLOW_GRACE_MS)
+                        }
+                        if (count >= RACE_MAX_HITS) {
+                            stopSignal.complete(Unit)
+                        }
+                        report("Ищем быстрый рабочий сервер")
+                    },
+                )
+            } finally {
+                watcher.cancel()
+            }
+        }
+
+        val winner = currentBest()
+        if (winner != null) {
+            VariantDiagnostics.searchInfo(
+                "Выбран лучший сервер (${winner.latencyMs} мс, всего найдено ${currentCount()}) · ${stats.summaryRu()}",
+            )
+            return winner
         }
 
         VariantDiagnostics.searchInfo("Поиск безуспешен · ${stats.summaryRu()}")
@@ -255,126 +448,149 @@ internal class NodeFinder(context: Context) {
         }
     }
 
-    private suspend fun probePreferred(
+    private suspend fun probePreferredAll(
         head: List<Candidate>,
         tcpPool: java.util.concurrent.Executor,
         runner: ProbeRunner,
         dispatcher: CoroutineDispatcher,
         stats: ProbeStats,
-    ): FoundNode? = withTimeoutOrNull(PREFERRED_BUDGET_MS) {
-        coroutineScope {
-            val result = CompletableDeferred<FoundNode?>()
-            val remaining = AtomicInteger(head.size)
-            head.forEach { candidate ->
-                launch(dispatcher) {
-                    val hit = resolveAndTcpConnect(candidate.profile, tcpPool)
-                    if (hit != null && !result.isCompleted) {
-                        stats.reachable.incrementAndGet()
-                        runner.probe(candidate, hit.ip, SOFT_PROBE_TIMEOUT_MS, result)?.let(result::complete)
-                        stats.probed.incrementAndGet()
+        stopSignal: CompletableDeferred<Unit>,
+        onHit: (Candidate, FoundNode) -> Unit,
+    ) {
+        withTimeoutOrNull(PREFERRED_BUDGET_MS) {
+            coroutineScope {
+                val fastGraceStarted = AtomicBoolean(false)
+                val localStop = CompletableDeferred<Unit>()
+                val gate = Semaphore(WORKERS)
+                val jobs = head.map { candidate ->
+                    launch(dispatcher) {
+                        gate.withPermit {
+                            if (stopSignal.isCompleted || localStop.isCompleted) return@withPermit
+                            val hit = resolveAndTcpConnect(candidate.profile, tcpPool)
+                            if (hit != null && !stopSignal.isCompleted && !localStop.isCompleted) {
+                                stats.reachable.incrementAndGet()
+                                runner.probe(candidate, hit.ip, PREFERRED_PROBE_TIMEOUT_MS, { stopSignal.isCompleted || localStop.isCompleted }) { node ->
+                                    onHit(candidate, node)
+                                    if (node.latencyMs <= FAST_ENOUGH_MS && fastGraceStarted.compareAndSet(false, true)) {
+                                        launch(dispatcher) {
+                                            delay(FAST_GRACE_MS)
+                                            localStop.complete(Unit)
+                                        }
+                                    }
+                                }
+                                stats.probed.incrementAndGet()
+                            }
+                        }
                     }
-                    if (remaining.decrementAndGet() == 0) result.complete(null)
                 }
+                val doneWatcher = launch(dispatcher) {
+                    jobs.joinAll()
+                    localStop.complete(Unit)
+                }
+                val outerWatcher = launch(dispatcher) {
+                    stopSignal.await()
+                    localStop.complete(Unit)
+                }
+                localStop.await()
+                doneWatcher.cancel()
+                outerWatcher.cancel()
+                coroutineContext.cancelChildren()
             }
-            val winner = result.await()
-            coroutineContext.cancelChildren()
-            winner
         }
     }
 
-    private suspend fun runPrioritySearch(
+    private suspend fun runPriorityPipeline(
         candidates: List<Candidate>,
         tcpPool: java.util.concurrent.Executor,
         runner: ProbeRunner,
         dispatcher: CoroutineDispatcher,
         stats: ProbeStats,
+        stopSignal: CompletableDeferred<Unit>,
+        budgetMs: Long,
         onProgress: (String) -> Unit,
-    ): FoundNode? = withTimeoutOrNull(SEARCH_BUDGET_MS) {
-        coroutineScope {
-            val queue = PriorityBlockingQueue<ReachableCandidate>()
-            val signal = Channel<Unit>(Channel.CONFLATED)
-            val producerDone = AtomicBoolean(false)
-            val highPriorityReady = AtomicInteger(0)
-            val groupCounts = ConcurrentHashMap<String, AtomicInteger>()
-            val result = CompletableDeferred<FoundNode?>()
+        onHit: (Candidate, FoundNode) -> Unit,
+    ) {
+        withTimeoutOrNull(budgetMs) {
+            coroutineScope {
+                val queue = PriorityBlockingQueue<ReachableCandidate>()
+                val signal = Channel<Unit>(Channel.CONFLATED)
+                val producerDone = AtomicBoolean(false)
+                val highPriorityReady = AtomicInteger(0)
+                val groupCounts = ConcurrentHashMap<String, AtomicInteger>()
 
-            // Sort TCP scan order by static priority (non-CF RU-SNI & Reality first) so the best
-            // candidates reach the priority queue in the very first few hundred milliseconds.
-            val scanOrder = candidates.sortedBy { FeedParser.priorityBucket(it) }
+                // Sort TCP scan order by static priority (non-CF RU-SNI & Reality first) so the best
+                // candidates reach the priority queue in the very first few hundred milliseconds.
+                val scanOrder = candidates.sortedBy { FeedParser.priorityBucket(it) }
 
-            launch(dispatcher) {
-                val gate = Semaphore(TCP_PARALLELISM)
-                coroutineScope {
-                    for (candidate in scanOrder) {
-                        if (result.isCompleted) break
-                        launch(dispatcher) {
-                            gate.withPermit {
-                                if (result.isCompleted) return@withPermit
-                                val hit = resolveAndTcpConnect(candidate.profile, tcpPool)
-                                if (hit != null && !result.isCompleted) {
-                                    val bucket = FeedParser.priorityBucket(candidate, hit.ip)
-                                    val groupKey = diversityKey(hit.ip, candidate.profile.serverName)
-                                    val penalty = groupCounts
-                                        .computeIfAbsent(groupKey) { AtomicInteger(0) }
-                                        .getAndIncrement()
-                                    queue.offer(ReachableCandidate(candidate, hit.ip, bucket, penalty, hit.rttMs))
-                                    if (bucket <= 2) highPriorityReady.incrementAndGet()
-                                    stats.reachable.incrementAndGet()
-                                    onProgress(stageLabel(bucket, stats.probed.get()))
-                                    signal.trySend(Unit)
+                launch(dispatcher) {
+                    val gate = Semaphore(TCP_PARALLELISM)
+                    coroutineScope {
+                        for (candidate in scanOrder) {
+                            if (stopSignal.isCompleted) break
+                            launch(dispatcher) {
+                                gate.withPermit {
+                                    if (stopSignal.isCompleted) return@withPermit
+                                    val hit = resolveAndTcpConnect(candidate.profile, tcpPool)
+                                    if (hit != null && !stopSignal.isCompleted) {
+                                        val bucket = FeedParser.priorityBucket(candidate, hit.ip)
+                                        val groupKey = diversityKey(hit.ip, candidate.profile.serverName)
+                                        val penalty = groupCounts
+                                            .computeIfAbsent(groupKey) { AtomicInteger(0) }
+                                            .getAndIncrement()
+                                        queue.offer(ReachableCandidate(candidate, hit.ip, bucket, penalty, hit.rttMs))
+                                        if (bucket <= 2) highPriorityReady.incrementAndGet()
+                                        stats.reachable.incrementAndGet()
+                                        onProgress(stageLabel(bucket, stats.probed.get()))
+                                        signal.trySend(Unit)
+                                    }
                                 }
                             }
                         }
                     }
+                    producerDone.set(true)
+                    signal.close()
                 }
-                producerDone.set(true)
-                signal.close()
-            }
 
-            // Brief head-start so the first worker batch picks high-priority RU-SNI / Reality relays
-            // instead of whatever arbitrary IP answered TCP SYN-ACK in 5 ms.
-            val headStartEnd = System.currentTimeMillis() + HEAD_START_MS
-            while (!result.isCompleted &&
-                !producerDone.get() &&
-                highPriorityReady.get() < WORKERS &&
-                System.currentTimeMillis() < headStartEnd
-            ) {
-                delay(50L)
-            }
+                // Brief head-start so the first worker batch picks high-priority RU-SNI / Reality relays
+                // instead of whatever arbitrary IP answered TCP SYN-ACK in 5 ms.
+                val headStartEnd = System.currentTimeMillis() + HEAD_START_MS
+                while (!stopSignal.isCompleted &&
+                    !producerDone.get() &&
+                    highPriorityReady.get() < WORKERS &&
+                    System.currentTimeMillis() < headStartEnd
+                ) {
+                    delay(50L)
+                }
 
-            val workerJobs = List(WORKERS) {
-                launch(dispatcher) {
-                    while (!result.isCompleted) {
-                        val item = queue.poll()
-                        if (item == null) {
-                            if (producerDone.get()) break
-                            val recv = signal.receiveCatching()
-                            if (recv.isClosed && queue.isEmpty()) break
-                            continue
-                        }
-                        val label = stageLabel(item.bucket, stats.probed.get())
-                        val found = runner.probe(item.candidate, item.resolvedIp, SOFT_PROBE_TIMEOUT_MS, result)
-                        stats.probed.incrementAndGet()
-                        onProgress(label)
-                        if (found != null) {
-                            result.complete(found)
-                            break
+                val workerJobs = List(WORKERS) {
+                    launch(dispatcher) {
+                        while (!stopSignal.isCompleted) {
+                            val item = queue.poll()
+                            if (item == null) {
+                                if (producerDone.get()) break
+                                val recv = signal.receiveCatching()
+                                if (recv.isClosed && queue.isEmpty()) break
+                                continue
+                            }
+                            val label = stageLabel(item.bucket, stats.probed.get())
+                            runner.probe(item.candidate, item.resolvedIp, SOFT_PROBE_TIMEOUT_MS, { stopSignal.isCompleted }) { node ->
+                                onHit(item.candidate, node)
+                            }
+                            stats.probed.incrementAndGet()
+                            onProgress(label)
                         }
                     }
                 }
-            }
 
-            launch(dispatcher) {
-                workerJobs.joinAll()
-                // Brief grace period in case a slow Go probe that already passed TCP finishes just
-                // after the last worker exited.
-                if (!result.isCompleted) delay(LATE_GRACE_MS)
-                result.complete(null)
-            }
+                launch(dispatcher) {
+                    workerJobs.joinAll()
+                    if (!stopSignal.isCompleted) delay(LATE_GRACE_MS)
+                    stopSignal.complete(Unit)
+                }
 
-            val winner = result.await()
-            coroutineContext.cancelChildren()
-            winner
+                stopSignal.await()
+                coroutineContext.cancelChildren()
+            }
         }
     }
 
@@ -457,8 +673,8 @@ internal class NodeFinder(context: Context) {
 
     /**
      * Runs Libv2ray.measureOutboundDelay on a bounded daemon pool gated by [nativeGate].
-     * Any successful completion writes straight into [winnerSink], so even a slow node that answers
-     * after the coroutine moved past [timeoutMs] is immediately promoted as a working winner.
+     * Any successful completion calls [onSuccess] even if it finishes after [timeoutMs], so slow
+     * relays that finish late are still captured into the verified pool.
      */
     private class ProbeRunner(
         private val nativePool: java.util.concurrent.Executor,
@@ -469,9 +685,10 @@ internal class NodeFinder(context: Context) {
             candidate: Candidate,
             resolvedIp: String?,
             timeoutMs: Long,
-            winnerSink: CompletableDeferred<FoundNode?>,
+            isCancelled: () -> Boolean,
+            onSuccess: (FoundNode) -> Unit,
         ): FoundNode? {
-            if (winnerSink.isCompleted) return null
+            if (isCancelled()) return null
             val profile = candidate.profile
             val config = runCatching { XrayConfigBuilder.buildProbeConfig(profile, resolvedIp) }.getOrNull()
             if (config == null) {
@@ -480,15 +697,14 @@ internal class NodeFinder(context: Context) {
             }
 
             val primaryUrl = PROBE_URLS[0]
-            when (val first = measure(profile, resolvedIp, config, primaryUrl, timeoutMs, winnerSink)) {
+            when (val first = measure(profile, resolvedIp, config, primaryUrl, timeoutMs, isCancelled, onSuccess)) {
                 is MeasureOutcome.Success ->
                     return FoundNode(profile, resolvedIp, primaryUrl, first.delayMs)
                 MeasureOutcome.UrlBlocked -> {
                     stats.urlBlocked.incrementAndGet()
-                    // Outer VLESS tunnel already reached the internet; try alternative endpoints.
                     for (altUrl in PROBE_URLS.drop(1)) {
-                        if (winnerSink.isCompleted) return null
-                        when (val alt = measure(profile, resolvedIp, config, altUrl, timeoutMs, winnerSink)) {
+                        if (isCancelled()) return null
+                        when (val alt = measure(profile, resolvedIp, config, altUrl, timeoutMs, isCancelled, onSuccess)) {
                             is MeasureOutcome.Success ->
                                 return FoundNode(profile, resolvedIp, altUrl, alt.delayMs)
                             MeasureOutcome.UrlBlocked -> stats.urlBlocked.incrementAndGet()
@@ -499,11 +715,9 @@ internal class NodeFinder(context: Context) {
                 }
                 is MeasureOutcome.Refused -> {
                     stats.recordRefused(first.code)
-                    // Only retry on an independent provider (DigiCert root CA) if the error could be
-                    // endpoint-specific (missing GTS root CA or exit-node blocking gstatic DNS).
-                    if ((first.code == "x509" || first.code == "dns") && !winnerSink.isCompleted) {
+                    if ((first.code == "x509" || first.code == "dns") && !isCancelled()) {
                         val altUrl = PROBE_URLS[1]
-                        when (val alt = measure(profile, resolvedIp, config, altUrl, timeoutMs, winnerSink)) {
+                        when (val alt = measure(profile, resolvedIp, config, altUrl, timeoutMs, isCancelled, onSuccess)) {
                             is MeasureOutcome.Success ->
                                 return FoundNode(profile, resolvedIp, altUrl, alt.delayMs)
                             is MeasureOutcome.Refused -> stats.recordRefused(alt.code)
@@ -536,9 +750,10 @@ internal class NodeFinder(context: Context) {
             config: String,
             url: String,
             timeoutMs: Long,
-            winnerSink: CompletableDeferred<FoundNode?>,
+            isCancelled: () -> Boolean,
+            onSuccess: (FoundNode) -> Unit,
         ): MeasureOutcome {
-            if (winnerSink.isCompleted) return MeasureOutcome.Hung
+            if (isCancelled()) return MeasureOutcome.Hung
             var acquired = false
             var submitted = false
             val answer = CompletableDeferred<MeasureOutcome>()
@@ -549,15 +764,16 @@ internal class NodeFinder(context: Context) {
                     true
                 }
                 if (gotPermit != true) return MeasureOutcome.Hung
-                if (winnerSink.isCompleted) return MeasureOutcome.Hung
+                if (isCancelled()) return MeasureOutcome.Hung
                 nativePool.execute {
                     val outcome = try {
-                        if (winnerSink.isCompleted) {
+                        if (isCancelled()) {
                             MeasureOutcome.Hung
                         } else {
                             val delay = Libv2ray.measureOutboundDelay(config, url)
                             if (delay >= 0) {
-                                winnerSink.complete(FoundNode(profile, resolvedIp, url, delay))
+                                val node = FoundNode(profile, resolvedIp, url, delay)
+                                runCatching { onSuccess(node) }
                                 MeasureOutcome.Success(delay)
                             } else {
                                 MeasureOutcome.Refused("neg")
@@ -645,11 +861,20 @@ internal class NodeFinder(context: Context) {
         private const val TCP_TIMEOUT_MS = 2_800
         private const val HEAD_START_MS = 700L
         private const val PERMIT_WAIT_MS = 18_000L
-        // Soft per-worker deadline; Go continues up to its own timeout and still wins via winnerSink
-        // if the relay answers slowly (e.g. 10-20s over congested LTE).
+        // Soft per-worker deadline; Go continues up to its own timeout and still captures late wins.
         private const val SOFT_PROBE_TIMEOUT_MS = 9_000L
-        private const val PREFERRED_BUDGET_MS = 16_000L
+        private const val PREFERRED_PROBE_TIMEOUT_MS = 6_500L
+        private const val PREFERRED_BUDGET_MS = 10_000L
         private const val SEARCH_BUDGET_MS = 105_000L
+        private const val SCAN_BUDGET_MS = 95_000L
         private const val LATE_GRACE_MS = 2_500L
+        // Smart speed-race thresholds so auto-connect does not settle immediately on a 5000 ms node.
+        private const val FAST_ENOUGH_MS = 650L
+        private const val ACCEPTABLE_MS = 1_500L
+        private const val FAST_GRACE_MS = 1_500L
+        private const val GOOD_GRACE_MS = 5_000L
+        private const val SLOW_GRACE_MS = 12_000L
+        private const val RACE_MAX_HITS = 5
+        private const val DEFAULT_SCAN_TARGET = 15
     }
 }

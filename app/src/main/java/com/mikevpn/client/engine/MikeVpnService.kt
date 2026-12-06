@@ -16,8 +16,11 @@ import com.mikevpn.client.R
 import com.mikevpn.client.VariantDiagnostics
 import com.mikevpn.client.adblock.HaGeZiBlocklistRepository
 import com.mikevpn.client.autoconnect.FeedParser
+import com.mikevpn.client.autoconnect.FoundNode
 import com.mikevpn.client.autoconnect.NoServerFoundException
 import com.mikevpn.client.autoconnect.NodeFinder
+import com.mikevpn.client.autoconnect.VerifiedServerScanner
+import com.mikevpn.client.autoconnect.VerifiedServerStore
 import com.mikevpn.client.data.MikeVpnPreferences
 import com.mikevpn.client.data.ProfileVault
 import com.mikevpn.client.policy.AppRoutingMode
@@ -66,10 +69,36 @@ class MikeVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_AUTO_CONNECT -> {
-                ensureForeground("Ищем рабочий сервер…")
+                VerifiedServerScanner.stop()
+                ensureForeground("Ищем быстрый сервер…")
                 replaceConnectJob { runAutoConnect(emptySet()) }
             }
+            ACTION_SWITCH_SERVER -> {
+                VerifiedServerScanner.stop()
+                ensureForeground("Переключаем на другой сервер…")
+                val currentId = VpnRuntimeState.state.value.activeServerId
+                val excluded = buildSet {
+                    if (currentId != null) {
+                        add(currentId)
+                        VerifiedServerStore.getNode(currentId)?.let { add(FeedParser.identity(it.profile)) }
+                    }
+                }
+                replaceConnectJob { runAutoConnect(excluded, allowAnyFresh = true) }
+            }
+            ACTION_CONNECT_VERIFIED -> {
+                VerifiedServerScanner.stop()
+                val serverId = intent.getStringExtra(EXTRA_SERVER_ID)
+                val node = serverId?.let(VerifiedServerStore::getNode)
+                if (node == null) {
+                    ensureForeground("Ищем быстрый сервер…")
+                    replaceConnectJob { runAutoConnect(emptySet()) }
+                } else {
+                    ensureForeground("Подключаемся к выбранному серверу…")
+                    replaceConnectJob { runConnectVerified(node) }
+                }
+            }
             ACTION_CONNECT, ACTION_RESTART -> {
+                VerifiedServerScanner.stop()
                 ensureForeground("Подключаемся…")
                 val uri = intent.getStringExtra(EXTRA_PROFILE_URI) ?: profileVault.selectedUri()
                 if (uri.isNullOrBlank()) {
@@ -143,7 +172,7 @@ class MikeVpnService : VpnService() {
 
     // region connect flows
 
-    private suspend fun runAutoConnect(initiallyExcluded: Set<String>) {
+    private suspend fun runAutoConnect(initiallyExcluded: Set<String>, allowAnyFresh: Boolean = false) {
         val excluded = initiallyExcluded.toMutableSet()
         val finder = NodeFinder(applicationContext)
         VariantDiagnostics.connecting()
@@ -151,7 +180,9 @@ class MikeVpnService : VpnService() {
         var lastMessage: String? = null
         try {
             repeat(MAX_CONNECT_ATTEMPTS) {
-                val found = finder.find(excluded) { progress ->
+                val maxCachedMs = if (allowAnyFresh) Long.MAX_VALUE else INSTANT_RECONNECT_MAX_MS
+                val cached = VerifiedServerStore.fastestFresh(excluded, maxLatencyMs = maxCachedMs)
+                val found = cached ?: finder.find(excluded) { progress ->
                     VpnRuntimeState.publish(
                         VpnUiState(
                             phase = VpnPhase.CONNECTING,
@@ -159,28 +190,36 @@ class MikeVpnService : VpnService() {
                             reachableServers = progress.reachable,
                             probedServers = progress.probed,
                             totalServers = progress.total,
+                            foundServers = progress.foundCount,
                         ),
                     )
                     updateNotification(progress.message)
                 }
                 val profile = found.profile
-                publishStep("Устанавливаем защищённое соединение")
+                val serverId = VerifiedServerStore.idFor(profile)
+                if (cached != null) {
+                    publishStep("Подключаем быстрый проверенный сервер")
+                } else {
+                    publishStep("Устанавливаем защищённое соединение")
+                }
                 try {
                     startTunnel(profile, resolvedAddress = found.resolvedIp)
-                    // Brief settle before checking the live Xray instance.
                     delay(TUNNEL_SETTLE_DELAY_MS)
                     publishStep("Проверяем соединение")
                     val latency = verifyRunningTunnel(attempts = 3, preferredUrl = found.matchedUrl)
                         ?: throw IllegalStateException("Tunnel did not carry traffic")
                     profileVault.rememberGoodUri(profile.originalUri)
-                    publishConnected(profile, latency)
-                    startWatchdog(profile, found.matchedUrl)
+                    VerifiedServerStore.upsert(found.copy(latencyMs = latency))
+                    publishConnected(profile, latency, serverId)
+                    startWatchdog(profile, serverId, found.matchedUrl)
                     return
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
                     VariantDiagnostics.searchInfo("Туннель не прошёл живую проверку, пробуем следующий узел")
                     excluded += FeedParser.identity(profile)
+                    excluded += serverId
+                    VerifiedServerStore.remove(serverId)
                     profileVault.forgetGoodUri(profile.originalUri)
                     stopTunnel()
                     lastMessage = safeError(exception)
@@ -196,13 +235,39 @@ class MikeVpnService : VpnService() {
         }
     }
 
+    private suspend fun runConnectVerified(node: FoundNode) {
+        val profile = node.profile
+        val serverId = VerifiedServerStore.idFor(profile)
+        VariantDiagnostics.connecting()
+        publishStep("Подключаемся к ${displayName(profile, serverId)}", reset = true)
+        try {
+            startTunnel(profile, resolvedAddress = node.resolvedIp)
+            delay(TUNNEL_SETTLE_DELAY_MS)
+            publishStep("Проверяем соединение")
+            val latency = verifyRunningTunnel(attempts = 2, preferredUrl = node.matchedUrl)
+                ?: throw IllegalStateException("Selected server did not carry traffic")
+            profileVault.rememberGoodUri(profile.originalUri)
+            VerifiedServerStore.upsert(node.copy(latencyMs = latency))
+            publishConnected(profile, latency, serverId)
+            startWatchdog(profile, serverId, node.matchedUrl)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            VariantDiagnostics.searchInfo("Выбранный сервер перестал отвечать, удаляем из списка")
+            VerifiedServerStore.remove(serverId)
+            profileVault.forgetGoodUri(profile.originalUri)
+            stopTunnel()
+            failConnect("Выбранный сервер перестал отвечать и убран из списка. Выберите другой или нажмите «Подключиться».")
+        }
+    }
+
     private suspend fun runManualConnect(uri: String) {
         VariantDiagnostics.connecting()
         publishStep("Подготовка защищённого туннеля", reset = true)
         try {
             val profile = VlessUriParser.parse(uri)
             startTunnel(profile)
-            publishConnected(profile, latency = null)
+            publishConnected(profile, latency = null, serverId = VerifiedServerStore.idFor(profile))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
@@ -227,13 +292,15 @@ class MikeVpnService : VpnService() {
         updateNotification(step)
     }
 
-    private fun publishConnected(profile: VlessProfile, latency: Long?) {
+    private fun publishConnected(profile: VlessProfile, latency: Long?, serverId: String) {
         val previous = VpnRuntimeState.state.value
+        val label = displayName(profile, serverId)
         VariantDiagnostics.connected()
         VpnRuntimeState.publish(
             VpnUiState(
                 phase = VpnPhase.CONNECTED,
-                profileName = displayName(profile),
+                profileName = label,
+                activeServerId = serverId,
                 message = previous.message.takeIf { previous.phase == VpnPhase.CONNECTED },
                 blockedDomainCount = previous.blockedDomainCount,
                 blocklistStale = previous.blocklistStale,
@@ -243,7 +310,7 @@ class MikeVpnService : VpnService() {
                 latencyMs = latency,
             ),
         )
-        updateNotification("Подключено · ${displayName(profile)}")
+        updateNotification("Подключено · $label")
     }
 
     // endregion
@@ -251,7 +318,7 @@ class MikeVpnService : VpnService() {
     // region watchdog
 
     /** Re-checks traffic through the live tunnel and swaps to another server if it stops working. */
-    private fun startWatchdog(profile: VlessProfile, preferredUrl: String? = null) {
+    private fun startWatchdog(profile: VlessProfile, serverId: String, preferredUrl: String? = null) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             var failures = 0
@@ -260,19 +327,21 @@ class MikeVpnService : VpnService() {
                 val latency = verifyRunningTunnel(attempts = 1, preferredUrl = preferredUrl)
                 if (latency != null) {
                     failures = 0
+                    VerifiedServerStore.updateLatency(serverId, latency)
                     val current = VpnRuntimeState.state.value
                     if (current.phase == VpnPhase.CONNECTED) VpnRuntimeState.publish(current.copy(latencyMs = latency))
                     delay(WATCHDOG_INTERVAL_MS)
                 } else {
                     failures++
                     if (failures >= WATCHDOG_MAX_FAILURES) {
+                        VerifiedServerStore.remove(serverId)
                         profileVault.forgetGoodUri(profile.originalUri)
-                        val failed = FeedParser.identity(profile)
+                        val failed = setOf(FeedParser.identity(profile), serverId)
                         // Detach from this job before replacing it; the new flow owns the tunnel now.
                         watchdogJob = null
                         connectJob = scope.launch {
                             publishStep("Сервер перестал отвечать. Подбираем другой", reset = true)
-                            runAutoConnect(setOf(failed))
+                            runAutoConnect(failed, allowAnyFresh = true)
                         }
                         return@launch
                     }
@@ -432,9 +501,11 @@ class MikeVpnService : VpnService() {
 
     // endregion
 
-    private fun displayName(profile: VlessProfile): String {
-        val cleaned = profile.name.substringBefore('|').filter { !it.isISOControl() }.trim()
-        return cleaned.ifBlank { profile.server }.take(36)
+    private fun displayName(profile: VlessProfile, serverId: String? = null): String {
+        if (serverId != null) {
+            VerifiedServerStore.getItem(serverId)?.label?.let { return it }
+        }
+        return VerifiedServerStore.cleanDisplayName(profile)
     }
 
     private fun safeError(exception: Exception): String {
@@ -509,16 +580,20 @@ class MikeVpnService : VpnService() {
 
     companion object {
         const val ACTION_AUTO_CONNECT = "com.mikevpn.client.action.AUTO_CONNECT"
+        const val ACTION_SWITCH_SERVER = "com.mikevpn.client.action.SWITCH_SERVER"
+        const val ACTION_CONNECT_VERIFIED = "com.mikevpn.client.action.CONNECT_VERIFIED"
         const val ACTION_CONNECT = "com.mikevpn.client.action.CONNECT"
         const val ACTION_RESTART = "com.mikevpn.client.action.RESTART"
         const val ACTION_DISCONNECT = "com.mikevpn.client.action.DISCONNECT"
         const val EXTRA_PROFILE_URI = "profile_uri"
+        const val EXTRA_SERVER_ID = "server_id"
 
         private const val CHANNEL_ID = "mike_vpn_connection"
         private const val NOTIFICATION_ID = 31
         private const val MAX_CONNECT_ATTEMPTS = 5
         private const val TUNNEL_SETTLE_DELAY_MS = 350L
-        private const val VERIFY_TIMEOUT_MS = 15_000L
+        private const val VERIFY_TIMEOUT_MS = 7_500L
+        private const val INSTANT_RECONNECT_MAX_MS = 1_500L
         private const val WATCHDOG_FIRST_DELAY_MS = 20_000L
         private const val WATCHDOG_INTERVAL_MS = 30_000L
         private const val WATCHDOG_RETRY_DELAY_MS = 4_000L

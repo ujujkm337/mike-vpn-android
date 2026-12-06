@@ -88,8 +88,8 @@ class HaGeZiBlocklistRepository(context: Context) {
         const val LIST_URL = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/multi-onlydomains.txt"
         private const val KEY_UPDATED_AT = "hagezi_multi_normal_updated_at"
         private const val UPDATE_INTERVAL_MS = 24L * 60L * 60L * 1_000L
-        private const val CONNECT_TIMEOUT_MS = 15_000
-        private const val READ_TIMEOUT_MS = 40_000
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val READ_TIMEOUT_MS = 12_000
         private const val MAX_LIST_BYTES = 12 * 1024 * 1024
         private const val MIN_EXPECTED_ENTRIES = 10_000
     }

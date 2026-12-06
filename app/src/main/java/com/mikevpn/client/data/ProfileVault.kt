@@ -94,7 +94,7 @@ class ProfileVault(context: Context) {
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val KEY_SELECTED_URI = "selected_uri_encrypted"
         const val KEY_GOOD_URIS = "good_uris_encrypted"
-        const val MAX_GOOD = 6
+        const val MAX_GOOD = 20
         const val GCM_IV_BYTES = 12
         const val GCM_TAG_BITS = 128
     }
