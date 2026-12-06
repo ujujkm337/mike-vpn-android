@@ -74,6 +74,70 @@ internal object FeedParser {
         }
     }
 
+    private val cfIpv4Cidrs: List<Pair<Long, Long>> = listOf(
+        cidr("173.245.48.0", 20),
+        cidr("103.21.244.0", 22),
+        cidr("103.22.200.0", 22),
+        cidr("103.31.4.0", 22),
+        cidr("141.101.64.0", 18),
+        cidr("108.162.192.0", 18),
+        cidr("190.93.240.0", 20),
+        cidr("188.114.96.0", 20),
+        cidr("197.234.240.0", 22),
+        cidr("198.41.128.0", 17),
+        cidr("162.158.0.0", 15),
+        cidr("104.16.0.0", 13),
+        cidr("104.24.0.0", 14),
+        cidr("172.64.0.0", 13),
+        cidr("131.0.72.0", 22),
+    )
+
+    private fun cidr(ip: String, prefix: Int): Pair<Long, Long> {
+        val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        return (parseIpv4(ip) and mask) to mask
+    }
+
+    private fun parseIpv4(ip: String): Long {
+        val parts = ip.split('.')
+        if (parts.size != 4) return -1L
+        var value = 0L
+        for (part in parts) {
+            val octet = part.toIntOrNull() ?: return -1L
+            if (octet !in 0..255) return -1L
+            value = (value shl 8) or octet.toLong()
+        }
+        return value
+    }
+
+    /** Detects Cloudflare anycast IPv4 addresses (frequently throttled/reset by TSPU in Russia). */
+    fun isCloudflareIp(ip: String?): Boolean {
+        val text = ip?.trim()?.removePrefix("[")?.removeSuffix("]")?.substringBefore('%').orEmpty()
+        if (text.isEmpty() || ':' in text) return false
+        val addr = parseIpv4(text)
+        if (addr < 0L) return false
+        return cfIpv4Cidrs.any { (network, mask) -> (addr and mask) == network }
+    }
+
+    /**
+     * Strict probe priority bucket (lower = probed first) after TCP resolution so fast-responding
+     * Cloudflare anycast edges never cut ahead of RU-SNI / whitelist / Reality relays.
+     */
+    fun priorityBucket(candidate: Candidate, resolvedIp: String? = null): Int {
+        val isCf = candidate.cfSni || isCloudflareIp(candidate.profile.server) || isCloudflareIp(resolvedIp)
+        if (isCf) return if (candidate.verified) 8 else 9
+        val isReality = candidate.profile.security == "reality"
+        return when {
+            candidate.verified && candidate.ruSni -> 0
+            candidate.verified && candidate.whitelist && isReality -> 1
+            candidate.verified && isReality -> 2
+            !candidate.verified && candidate.ruSni -> 3
+            candidate.verified && candidate.whitelist -> 4
+            candidate.verified -> 5
+            !candidate.verified && candidate.whitelist -> 6
+            else -> 7
+        }
+    }
+
     fun isCfSni(sni: String?): Boolean {
         val host = sni?.trim()?.trimEnd('.')?.lowercase().orEmpty()
         if (host.isEmpty()) return false
@@ -129,16 +193,17 @@ internal object FeedParser {
         val proven = interleaveVerified(verifiedAll, random)
 
         val unverified = remaining.filter { !it.verified }
-        val isCleanWhitelist: (Candidate) -> Boolean = { it.ruSni || (it.whitelist && !it.cfSni) }
-        val unvRuSni = unverified.filter { it.ruSni }.shuffled(random)
-        val unvWhitelist = unverified.filter { !it.ruSni && it.whitelist && !it.cfSni }.shuffled(random)
+        val isCf: (Candidate) -> Boolean = { it.cfSni || isCloudflareIp(it.profile.server) }
+        val isCleanWhitelist: (Candidate) -> Boolean = { (it.ruSni || it.whitelist) && !isCf(it) }
+        val unvRuSni = unverified.filter { it.ruSni && !isCf(it) }.shuffled(random)
+        val unvWhitelist = unverified.filter { !it.ruSni && it.whitelist && !isCf(it) }.shuffled(random)
         val unvRegular = unverified
-            .filter { !isCleanWhitelist(it) && !it.cfSni }
+            .filter { !isCleanWhitelist(it) && !isCf(it) }
             .groupBy { it.tier }
             .toSortedMap()
             .flatMap { (_, list) -> list.shuffled(random) }
         val unvCf = unverified
-            .filter { !isCleanWhitelist(it) && it.cfSni }
+            .filter { isCf(it) }
             .groupBy { it.tier }
             .toSortedMap()
             .flatMap { (_, list) -> list.shuffled(random) }
@@ -155,18 +220,19 @@ internal object FeedParser {
                 .flatMap { it.shuffled(random) },
         )
 
-        val isCleanWhitelist: (Candidate) -> Boolean = { it.ruSni || (it.whitelist && !it.cfSni) }
-        val ruSni = sortAndShuffle(verified.filter { it.ruSni })
-        val wlOther = sortAndShuffle(verified.filter { !it.ruSni && it.whitelist && !it.cfSni })
+        val isCf: (Candidate) -> Boolean = { it.cfSni || isCloudflareIp(it.profile.server) }
+        val isCleanWhitelist: (Candidate) -> Boolean = { (it.ruSni || it.whitelist) && !isCf(it) }
+        val ruSni = sortAndShuffle(verified.filter { it.ruSni && !isCf(it) })
+        val wlOther = sortAndShuffle(verified.filter { !it.ruSni && it.whitelist && !isCf(it) })
         val wl = ArrayDeque<Candidate>(ruSni.size + wlOther.size).apply {
             while (ruSni.isNotEmpty() || wlOther.isNotEmpty()) {
                 ruSni.removeFirstOrNull()?.let(::addLast)
                 wlOther.removeFirstOrNull()?.let(::addLast)
             }
         }
-        val realityNonCf = sortAndShuffle(verified.filter { !isCleanWhitelist(it) && !it.cfSni && it.profile.security == "reality" })
-        val tlsNonCf = sortAndShuffle(verified.filter { !isCleanWhitelist(it) && !it.cfSni && it.profile.security != "reality" })
-        val cf = sortAndShuffle(verified.filter { !isCleanWhitelist(it) && it.cfSni })
+        val realityNonCf = sortAndShuffle(verified.filter { !isCleanWhitelist(it) && !isCf(it) && it.profile.security == "reality" })
+        val tlsNonCf = sortAndShuffle(verified.filter { !isCleanWhitelist(it) && !isCf(it) && it.profile.security != "reality" })
+        val cf = sortAndShuffle(verified.filter { isCf(it) })
 
         // Weighted round-robin: 2x RU-SNI/non-CF whitelist, 2x non-CF Reality, 1x non-CF TLS, plus 1x CF every 2 rounds.
         val out = ArrayList<Candidate>(verified.size)

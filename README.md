@@ -97,6 +97,12 @@
 4. **CDN-зеркала** (jsDelivr кэширует до 12 ч) подключаются только если основной источник не ответил за 2,5 с.
 5. **CI-сборка** (`.github/workflows/build.yml`): тесты, `adminDebug`, `consumerRelease`, подписанный постоянным ключом из GitHub Secrets (обновления поверх установленной версии работают), публикация в Releases.
 
+## v3.3.2 — приоритетная очередь поиска, отсев скрытых Cloudflare IP и рост охвата в 4–5×
+
+- **Приоритетная очередь вместо FIFO-гонки TCP:** в v3.3.1 65 из 450 `verified`-узлов (включая 47 со скрытым не-CF SNI) вели на IPv4-подсети Cloudflare и первыми отвечали на TCP SYN-ACK, забивая все 14 нативных потоков на 24 с — в итоге успевало провериться только ~58 из 414 доступных по TCP узлов. В `FeedParser.kt` добавлена проверка 15 официальных IPv4 CIDR Cloudflare (`isCloudflareIp`) по реальному IP после DNS-резолва и строгие корзины приоритетов (`priorityBucket`: `0` RU-SNI verified → `1` whitelist Reality → `2` non-CF Reality → `3` RU-SNI unverified → `4–5` non-CF TLS → `6–7` резерв → `8–9` Cloudflare), плюс разнообразие по `/24 + SNI`.
+- **Высокая пропускная способность (`NodeFinder.kt`):** единый конвейер (`48` TCP / `20` воркеров / `32` нативных потока, бюджет `105 с`), 1 вызов `measureOutboundDelay` (внутри уже 2 HTTPS GET с TLS-проверкой) на узел вместо 2–4, захват «поздних» успешных ответов медленных узлов через `winnerSink`, автоматический fallback на `captive.apple.com` (DigiCert CA) при `x509`/`dns`.
+- **Совместимость и диагностика:** `URLDecoder.decode(..., "UTF-8")` для Android 7–12 (`minSdk 24`), нормализация `splithttp` → `xhttp`, замена `fp=unsafe` на `chrome`, фиксированные обезличенные подкоды отказов (`[tls]`, `[x509]`, `[ws]`, `[grpc]`, `[conn]`, `[dns]`, `[closed]`).
+
 ## v3.3.1 — исправление критической ошибки инициализации Xray-core (`xray.xudp.basekey`)
 
 - **Причина 100% `ошибка ядра` на всех серверах (унаследована от базового исходника):** `CoreEnv.ensureInitialised()` передавал в `Libv2ray.initCoreEnv(..., key)` обычный 36-символьный `UUID.randomUUID().toString()`. В `Xray-core` (через `platform.ReloadEnvSettings()` внутри каждого `core.New()`) переменная `xray.xudp.basekey` строго требует ровно **32 байта** в `base64.RawURLEncoding` (43 ASCII-символа без padding), а UUID декодируется в 27 байт — из-за чего **каждый** вызов `measureOutboundDelay` и `startLoop` мгновенно падал с `instance creation failed: xray.xudp.basekey: invalid value (BaseKey must be 32 bytes)`.

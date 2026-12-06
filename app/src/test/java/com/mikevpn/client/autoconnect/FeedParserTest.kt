@@ -115,4 +115,28 @@ class FeedParserTest {
         assertTrue(parsed[1].cfSni)
         assertFalse(parsed[1].ruSni)
     }
+    @Test
+    fun `detects Cloudflare IPv4 CIDRs and deprioritizes domains resolving to Cloudflare`() {
+        assertTrue(FeedParser.isCloudflareIp("104.17.145.43"))
+        assertTrue(FeedParser.isCloudflareIp("172.67.168.169"))
+        assertTrue(FeedParser.isCloudflareIp("162.159.135.234"))
+        assertTrue(FeedParser.isCloudflareIp("188.114.98.1"))
+        assertFalse(FeedParser.isCloudflareIp("172.63.255.255"))
+        assertFalse(FeedParser.isCloudflareIp("51.250.1.1"))
+        assertFalse(FeedParser.isCloudflareIp("not-an-ip"))
+
+        val body = """{"schema_version":3,"nodes":[
+            {"tier":0,"verified":true,"ru_sni":true,"uri":"vless://$uuid1@51.250.1.1:443?security=reality&type=tcp&sni=yandex.ru&pbk=KEY#ru"},
+            {"tier":0,"verified":true,"uri":"vless://$uuid1@edge.example.org:443?security=tls&type=ws&sni=edge.example.org#dom"},
+            {"tier":0,"verified":false,"ru_sni":true,"uri":"vless://$uuid1@95.163.1.1:443?security=reality&type=tcp&sni=vk.ru&pbk=KEY#unvru"}
+        ]}"""
+        val parsed = FeedParser.parse(body)
+        assertEquals(0, FeedParser.priorityBucket(parsed[0], "51.250.1.1"))
+        // Domain without cf_sni still drops to Cloudflare bucket when DNS resolves to 104.16.x.x
+        assertEquals(8, FeedParser.priorityBucket(parsed[1], "104.16.5.5"))
+        // Clean non-CF TLS stays ahead of Cloudflare
+        assertEquals(5, FeedParser.priorityBucket(parsed[1], "203.0.113.10"))
+        // Unverified RU-SNI ranks ahead of general TLS so RU-only relays are tested promptly
+        assertEquals(3, FeedParser.priorityBucket(parsed[2], "95.163.1.1"))
+    }
 }

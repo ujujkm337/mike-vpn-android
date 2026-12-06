@@ -282,12 +282,16 @@ class MikeVpnService : VpnService() {
         }
     }
 
-    /** Fetches a tiny HTTPS page through the running Xray instance; returns the delay or null. */
+    /**
+     * Fetches a tiny HTTPS page through the running Xray instance; returns the delay or null.
+     * When [preferredUrl] already succeeded during candidate probing, tries an independent
+     * endpoint first so the live tunnel is confirmed against two providers when possible.
+     */
     private suspend fun verifyRunningTunnel(attempts: Int, preferredUrl: String? = null): Long? {
         val controller = coreController ?: return null
         val urls = buildList {
-            preferredUrl?.let(::add)
             NodeFinder.PROBE_URLS.forEach { if (it != preferredUrl) add(it) }
+            preferredUrl?.let(::add)
         }
         repeat(attempts) { index ->
             for (url in urls) {
@@ -512,7 +516,7 @@ class MikeVpnService : VpnService() {
 
         private const val CHANNEL_ID = "mike_vpn_connection"
         private const val NOTIFICATION_ID = 31
-        private const val MAX_CONNECT_ATTEMPTS = 4
+        private const val MAX_CONNECT_ATTEMPTS = 5
         private const val TUNNEL_SETTLE_DELAY_MS = 350L
         private const val VERIFY_TIMEOUT_MS = 15_000L
         private const val WATCHDOG_FIRST_DELAY_MS = 20_000L

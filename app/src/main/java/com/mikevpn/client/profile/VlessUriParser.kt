@@ -45,6 +45,7 @@ object VlessUriParser {
         require(encryption.isNullOrBlank() || encryption == "none") { "Unsupported VLESS encryption" }
         val network = when (query["type"]?.trim()?.lowercase().orEmpty()) {
             "", "tcp", "raw" -> "tcp"
+            "splithttp" -> "xhttp"
             else -> query["type"]!!.trim().lowercase()
         }
         require(network in supportedNetworks) { "Unsupported VLESS transport: $network" }
@@ -65,6 +66,9 @@ object VlessUriParser {
         val grpcAuthority = cleanHostHeader(query["authority"])
         val xhttpExtraJson = parseXhttpExtra(query["extra"])
 
+        val rawFp = query["fp"]?.trim()?.takeIf(String::isNotEmpty)
+        val fingerprint = if (rawFp.equals("unsafe", ignoreCase = true)) "chrome" else rawFp
+
         return VlessProfile(
             name = name,
             server = server,
@@ -73,7 +77,7 @@ object VlessUriParser {
             network = network,
             security = security,
             serverName = serverName,
-            fingerprint = query["fp"]?.trim()?.takeIf(String::isNotEmpty),
+            fingerprint = fingerprint,
             publicKey = publicKey,
             shortId = shortId,
             flow = query["flow"]?.trim()?.takeIf(String::isNotEmpty),
@@ -119,6 +123,6 @@ object VlessUriParser {
 
     private fun percentDecode(value: String): String {
         val safe = barePercentPattern.replace(value.replace("+", "%2B"), "%25")
-        return URLDecoder.decode(safe, StandardCharsets.UTF_8)
+        return URLDecoder.decode(safe, StandardCharsets.UTF_8.name())
     }
 }
