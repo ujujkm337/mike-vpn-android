@@ -76,10 +76,22 @@ internal class NodeFinder(context: Context) {
         val refused = AtomicInteger(0)
         val urlBlocked = AtomicInteger(0)
         val configError = AtomicInteger(0)
+        @Volatile
+        var firstCoreErrorCode: String? = null
 
-        fun summaryRu(): String =
-            "источник: ${feedSource.labelRu}, проверено: ${probed.get()}/$total, TCP: ${reachable.get()}, " +
-                "сброс: ${reset.get()}, таймаут: ${timeout.get()}, отказ: ${refused.get()}"
+        fun recordCoreError(code: String) {
+            configError.incrementAndGet()
+            if (firstCoreErrorCode == null) firstCoreErrorCode = code
+        }
+
+        fun summaryRu(): String = buildString {
+            append("источник: ${feedSource.labelRu}, проверено: ${probed.get()}/$total, TCP: ${reachable.get()}, ")
+            append("сброс: ${reset.get()}, таймаут: ${timeout.get()}, отказ: ${refused.get()}")
+            if (configError.get() > 0) {
+                append(", ядро: ${configError.get()}")
+                firstCoreErrorCode?.let { append(" [$it]") }
+            }
+        }
     }
 
     /** @param excluded link identities that already failed in this session. */
@@ -283,7 +295,10 @@ internal class NodeFinder(context: Context) {
             if (stats.reset.get() > 0) append(", сброс: ${stats.reset.get()}")
             if (stats.timeout.get() > 0) append(", таймаут: ${stats.timeout.get()}")
             if (stats.refused.get() > 0) append(", отказ: ${stats.refused.get()}")
-            if (stats.configError.get() > 0) append(", ошибка ядра: ${stats.configError.get()}")
+            if (stats.configError.get() > 0) {
+                append(", ошибка ядра: ${stats.configError.get()}")
+                stats.firstCoreErrorCode?.let { append(" [$it]") }
+            }
         }
         return when {
             stats.timeout.get() > stats.reset.get() + stats.refused.get() ->
@@ -457,8 +472,8 @@ internal class NodeFinder(context: Context) {
         data object Hung : MeasureOutcome
         /** TCP RST / EOF — may be DPI interference or a transient reset. */
         data object Reset : MeasureOutcome
-        /** Xray rejected the config JSON or failed to initialize the outbound. */
-        data object ConfigError : MeasureOutcome
+        /** Xray rejected the config JSON or failed to initialize the outbound (fixed static code). */
+        data class ConfigError(val code: String) : MeasureOutcome
         /** Hard refusal, DNS error, invalid certificate, or handshake failure. */
         data object Refused : MeasureOutcome
     }
@@ -476,7 +491,7 @@ internal class NodeFinder(context: Context) {
             val profile = candidate.profile
             val config = runCatching { XrayConfigBuilder.buildProbeConfig(profile, resolvedIp) }.getOrNull()
             if (config == null) {
-                stats.configError.incrementAndGet()
+                stats.recordCoreError("build")
                 return ProbeResult.Dead
             }
             val required = if (relaxed) 1 else REQUIRED_SUCCESSES
@@ -522,8 +537,8 @@ internal class NodeFinder(context: Context) {
                             return if (!relaxed && (candidate.whitelist || candidate.ruSni)) ProbeResult.Slow else ProbeResult.Dead
                         }
                     }
-                    MeasureOutcome.ConfigError -> {
-                        stats.configError.incrementAndGet()
+                    is MeasureOutcome.ConfigError -> {
+                        stats.recordCoreError(outcome.code)
                         return ProbeResult.Dead
                     }
                     MeasureOutcome.Refused -> {
@@ -576,8 +591,23 @@ internal class NodeFinder(context: Context) {
         private fun classifyError(rawMessage: String): MeasureOutcome {
             val text = rawMessage.lowercase()
             return when {
-                "config load error" in text || "instance creation failed" in text || "startup failed" in text ->
-                    MeasureOutcome.ConfigError
+                "config load error" in text -> MeasureOutcome.ConfigError(
+                    when {
+                        "reality" in text -> "json-reality"
+                        "tls" in text -> "json-tls"
+                        "xhttp" in text || "splithttp" in text -> "json-xhttp"
+                        "grpc" in text -> "json-grpc"
+                        else -> "json"
+                    },
+                )
+                "instance creation failed" in text -> MeasureOutcome.ConfigError(
+                    when {
+                        "xudp" in text || "reload environment" in text -> "init-env"
+                        "asset" in text || "geo" in text -> "init-asset"
+                        else -> "init"
+                    },
+                )
+                "startup failed" in text -> MeasureOutcome.ConfigError("start")
                 "invalid status" in text -> MeasureOutcome.UrlBlocked
                 "deadline" in text || "timeout" in text || "timed out" in text || "canceled" in text ->
                     MeasureOutcome.Hung

@@ -81,8 +81,8 @@ android {
         applicationId = "com.mikevpn.client"
         minSdk = 24
         targetSdk = 37
-        versionCode = 3_003_000
-        versionName = "3.3.0"
+        versionCode = 3_003_001
+        versionName = "3.3.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += configuredAbis

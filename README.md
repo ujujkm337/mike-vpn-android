@@ -97,6 +97,12 @@
 4. **CDN-зеркала** (jsDelivr кэширует до 12 ч) подключаются только если основной источник не ответил за 2,5 с.
 5. **CI-сборка** (`.github/workflows/build.yml`): тесты, `adminDebug`, `consumerRelease`, подписанный постоянным ключом из GitHub Secrets (обновления поверх установленной версии работают), публикация в Releases.
 
+## v3.3.1 — исправление критической ошибки инициализации Xray-core (`xray.xudp.basekey`)
+
+- **Причина 100% `ошибка ядра` на всех серверах (унаследована от базового исходника):** `CoreEnv.ensureInitialised()` передавал в `Libv2ray.initCoreEnv(..., key)` обычный 36-символьный `UUID.randomUUID().toString()`. В `Xray-core` (через `platform.ReloadEnvSettings()` внутри каждого `core.New()`) переменная `xray.xudp.basekey` строго требует ровно **32 байта** в `base64.RawURLEncoding` (43 ASCII-символа без padding), а UUID декодируется в 27 байт — из-за чего **каждый** вызов `measureOutboundDelay` и `startLoop` мгновенно падал с `instance creation failed: xray.xudp.basekey: invalid value (BaseKey must be 32 bytes)`.
+- **Исправление:** `CoreEnv.kt` теперь генерирует криптостойкий 32-байтный ключ (`SecureRandom`) и кодирует его в RFC 4648 URL-safe Base64 без padding (`43` символа, совместимо с `minSdk 24`). При обновлении поверх `v3.2.0` / `v3.3.0` старый UUID в `SharedPreferences` автоматически валидируется и заменяется. Добавлены unit-тесты `CoreEnvTest.kt`.
+- **Защита от устаревшего кэша CDN:** `NodeFeed.kt` сравнивает `generated_at` и не даунгрейдит более свежий встроенный/локальный индекс устаревшим ответом зеркала.
+
 ## v3.3.0 — исправление быстрого отклонения конфигов и диверсификация индекса для РФ
 
 Что было сломано в v3.2.0 и исправлено:

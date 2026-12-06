@@ -38,10 +38,19 @@ internal class NodeFeed(context: Context) {
     )
 
     suspend fun load(): Result = withContext(Dispatchers.IO) {
-        liveFeed()?.let { return@withContext it }
-        cachedFeed()?.let { return@withContext it }
-        bundledFeed()?.let { return@withContext it }
-        Result(emptyList(), Source.BUNDLED)
+        val localBest = listOfNotNull(cachedFeed(), bundledFeed())
+            .maxWithOrNull(compareBy<Result> { it.generatedAt.orEmpty() })
+        val live = liveFeed()
+        when {
+            live != null && localBest != null -> {
+                val liveTs = live.generatedAt.orEmpty()
+                val localTs = localBest.generatedAt.orEmpty()
+                if (localTs.isNotEmpty() && liveTs.isNotEmpty() && localTs > liveTs) localBest else live
+            }
+            live != null -> live
+            localBest != null -> localBest
+            else -> Result(emptyList(), Source.BUNDLED)
+        }
     }
 
     private suspend fun liveFeed(): Result? = coroutineScope {
@@ -66,8 +75,12 @@ internal class NodeFeed(context: Context) {
         for (index in MIRRORS.indices) {
             val answer = answers.receive()
             if (answer != null) {
-                result = Result(answer.second, Source.LIVE, extractGeneratedAt(answer.first))
-                runCatching { writeCache(answer.first) }
+                val ts = extractGeneratedAt(answer.first)
+                result = Result(answer.second, Source.LIVE, ts)
+                val existingTs = cachedFeed()?.generatedAt.orEmpty()
+                if (existingTs.isEmpty() || ts.orEmpty() >= existingTs) {
+                    runCatching { writeCache(answer.first) }
+                }
                 break
             }
         }
