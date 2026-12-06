@@ -148,6 +148,7 @@ internal fun MikeVpnHome() {
     var showLicenses by remember { mutableStateOf(false) }
     var pendingChanges by remember { mutableStateOf(false) }
     var pendingConnectUri by remember { mutableStateOf<String?>(null) }
+    var pendingAutoConnect by remember { mutableStateOf(false) }
     val anyDialogOpen = showServers || showApps || showDomainRules || showAdAllowlist || showLicenses
     BackHandler(enabled = selectedTab != MainTab.OVERVIEW && !anyDialogOpen) { selectedTab = MainTab.OVERVIEW }
 
@@ -155,7 +156,12 @@ internal fun MikeVpnHome() {
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         val uri = pendingConnectUri
-        if (result.resultCode == Activity.RESULT_OK && !uri.isNullOrBlank()) {
+        val auto = pendingAutoConnect
+        pendingAutoConnect = false
+        if (result.resultCode == Activity.RESULT_OK && auto) {
+            launchAutoConnectService(context)
+            pendingChanges = false
+        } else if (result.resultCode == Activity.RESULT_OK && !uri.isNullOrBlank()) {
             launchVpnService(context, uri, restart = vpnState.phase == VpnPhase.CONNECTED)
             pendingChanges = false
         } else {
@@ -163,7 +169,21 @@ internal fun MikeVpnHome() {
         }
     }
 
+    fun requestAutoConnect() {
+        pendingConnectUri = null
+        pendingAutoConnect = true
+        val permissionIntent = VpnService.prepare(context)
+        if (permissionIntent == null) {
+            pendingAutoConnect = false
+            launchAutoConnectService(context)
+            pendingChanges = false
+        } else {
+            vpnPermissionLauncher.launch(permissionIntent)
+        }
+    }
+
     fun requestConnect(profile: VlessProfile, restart: Boolean = false) {
+        pendingAutoConnect = false
         pendingConnectUri = profile.originalUri
         val permissionIntent = VpnService.prepare(context)
         if (permissionIntent == null) {
@@ -234,6 +254,7 @@ internal fun MikeVpnHome() {
                     adBlockEnabled = adBlockEnabled,
                     appMode = appMode,
                     onConnect = { selectedProfile?.let { requestConnect(it, restart = vpnState.phase == VpnPhase.CONNECTED) } },
+                    onAutoConnect = ::requestAutoConnect,
                     onDisconnect = {
                         context.startService(Intent(context, MikeVpnService::class.java).setAction(MikeVpnService.ACTION_DISCONNECT))
                         pendingChanges = false
@@ -281,6 +302,7 @@ internal fun MikeVpnHome() {
                         adBlockEnabled = adBlockEnabled,
                         appMode = appMode,
                         onConnect = { selectedProfile?.let { requestConnect(it) } },
+                        onAutoConnect = ::requestAutoConnect,
                         onDisconnect = { context.startService(Intent(context, MikeVpnService::class.java).setAction(MikeVpnService.ACTION_DISCONNECT)) },
                         onChooseProfile = { showServers = true },
                         onOpenFilters = { selectedTab = MainTab.FILTERS },
@@ -348,6 +370,7 @@ private fun OverviewScreen(
     adBlockEnabled: Boolean,
     appMode: AppRoutingMode,
     onConnect: () -> Unit,
+    onAutoConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onChooseProfile: () -> Unit,
     onOpenFilters: () -> Unit,
@@ -355,7 +378,7 @@ private fun OverviewScreen(
     onOpenLicenses: () -> Unit,
 ) {
     ScrollPage(modifier) {
-        StatusHero(state = state, profile = selectedProfile, onConnect = onConnect, onDisconnect = onDisconnect, onChooseProfile = onChooseProfile)
+        StatusHero(state = state, profile = selectedProfile, onConnect = onConnect, onAutoConnect = onAutoConnect, onDisconnect = onDisconnect, onChooseProfile = onChooseProfile)
         SectionHeading("КОНФИГУРАЦИЯ", "Текущая политика туннеля")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             QuickInfoCard(
@@ -396,6 +419,7 @@ private fun StatusHero(
     state: VpnUiState,
     profile: VlessProfile?,
     onConnect: () -> Unit,
+    onAutoConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onChooseProfile: () -> Unit,
 ) {
@@ -413,12 +437,27 @@ private fun StatusHero(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("СОСТОЯНИЕ ТУННЕЛЯ", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, letterSpacing = 1.4.sp)
                     Text(phaseLabel(state.phase), style = MaterialTheme.typography.headlineSmall, color = accent, fontWeight = FontWeight.Bold)
+                    if (state.phase == VpnPhase.CONNECTING && !state.step.isNullOrBlank()) {
+                        val counters = if (state.totalServers > 0) " (TCP: ${state.reachableServers}, проверено: ${state.probedServers}/${state.totalServers})" else ""
+                        Text("${state.step}$counters", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else if (state.phase == VpnPhase.CONNECTED && !state.profileName.isNullOrBlank()) {
+                        val ping = state.latencyMs?.let { " · $it мс" }.orEmpty()
+                        Text("${state.profileName}$ping", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             if (profile == null) {
-                Text("Добавьте VLESS-профиль, чтобы начать.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(onClick = onChooseProfile, modifier = Modifier.fillMaxWidth()) { Text("Добавить профиль") }
+                Text("Запустите автоподбор рабочего ключа или добавьте VLESS-профиль вручную.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = onChooseProfile, modifier = Modifier.weight(1f)) { Text("Профиль") }
+                    when (state.phase) {
+                        VpnPhase.CONNECTED, VpnPhase.CONNECTING -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) {
+                            Text(if (state.phase == VpnPhase.CONNECTING) "Отмена" else "Отключить")
+                        }
+                        else -> Button(onClick = onAutoConnect, modifier = Modifier.weight(1.3f)) { Text("Автоподбор") }
+                    }
+                }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(profile.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -428,13 +467,16 @@ private fun StatusHero(
                     OutlinedButton(onClick = onChooseProfile, modifier = Modifier.weight(1f)) { Text("Сменить") }
                     when (state.phase) {
                         VpnPhase.CONNECTED -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) { Text("Отключить") }
-                        VpnPhase.CONNECTING -> Button(onClick = {}, enabled = false, modifier = Modifier.weight(1.3f)) {
+                        VpnPhase.CONNECTING -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text("Запуск…")
+                            Text("Отмена")
                         }
                         else -> Button(onClick = onConnect, modifier = Modifier.weight(1.3f)) { Text("Подключить") }
                     }
+                }
+                if (state.phase != VpnPhase.CONNECTING && state.phase != VpnPhase.CONNECTED) {
+                    OutlinedButton(onClick = onAutoConnect, modifier = Modifier.fillMaxWidth()) { Text("Автоподбор рабочего сервера") }
                 }
             }
         }
@@ -925,6 +967,12 @@ private fun loadLaunchableApps(context: Context): List<AppChoice> {
         }
         .distinctBy { it.packageName }
         .sortedBy { it.label.lowercase() }
+}
+
+private fun launchAutoConnectService(context: Context) {
+    val intent = Intent(context, MikeVpnService::class.java)
+        .setAction(MikeVpnService.ACTION_AUTO_CONNECT)
+    ContextCompat.startForegroundService(context, intent)
 }
 
 private fun launchVpnService(context: Context, uri: String, restart: Boolean) {

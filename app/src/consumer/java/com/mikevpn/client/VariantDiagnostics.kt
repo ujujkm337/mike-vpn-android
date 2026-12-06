@@ -9,6 +9,7 @@ internal object VariantDiagnostics {
     fun disconnected() = Unit
     fun failed(safeReason: String? = null) = Unit
     fun manualCheck() = Unit
+    fun searchInfo(summary: String) = Unit
     fun blocklistLoaded(domainCount: Int, stale: Boolean, fromCache: Boolean) = Unit
     fun selfCheckCompleted(passed: Int, warnings: Int, failed: Int) = Unit
 }

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
@@ -116,6 +117,7 @@ private fun ConsumerHome() {
     val vpn by VpnRuntimeState.state.collectAsState()
     val preferences = remember { MikeVpnPreferences(context) }
     var adBlock by remember { mutableStateOf(preferences.isAdBlockEnabled()) }
+    var showLicenses by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) startAutoConnect(context)
@@ -201,6 +203,18 @@ private fun ConsumerHome() {
                 lineHeight = 15.sp,
                 textAlign = TextAlign.Center,
             )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Открытые лицензии · v${BuildConfig.VERSION_NAME}",
+                color = Ink.Muted.copy(alpha = 0.85f),
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .clickable { showLicenses = true }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+        if (showLicenses) {
+            LicensesDialog(context = context, onDismiss = { showLicenses = false })
         }
     }
 }
@@ -381,20 +395,21 @@ private fun PowerButton(phase: VpnPhase, accent: Color, onClick: () -> Unit) {
 
 @Composable
 private fun StatusDetails(state: VpnUiState, accent: Color) {
-    Box(modifier = Modifier.fillMaxWidth().height(84.dp), contentAlignment = Alignment.TopCenter) {
+    Box(modifier = Modifier.fillMaxWidth().heightIn(min = 92.dp), contentAlignment = Alignment.TopCenter) {
         when (state.phase) {
             VpnPhase.CONNECTING -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 LinearProgressIndicator(
-                    modifier = Modifier.width(200.dp).height(4.dp),
+                    modifier = Modifier.width(220.dp).height(4.dp),
                     color = accent,
                     trackColor = accent.copy(alpha = 0.16f),
                 )
                 Spacer(Modifier.height(12.dp))
                 if (state.totalServers > 0) {
                     Text(
-                        "Найдено доступных: ${state.reachableServers} · проверено: ${state.probedServers}",
+                        "Доступно по TCP: ${state.reachableServers} · проверено: ${state.probedServers} / ${state.totalServers}",
                         color = Ink.Secondary,
                         fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
                     )
                 }
             }

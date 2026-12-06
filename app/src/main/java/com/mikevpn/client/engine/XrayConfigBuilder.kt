@@ -2,6 +2,7 @@ package com.mikevpn.client.engine
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.mikevpn.client.policy.DomainAction
 import com.mikevpn.client.policy.DomainPolicy
 import com.mikevpn.client.policy.DomainRule
@@ -18,11 +19,13 @@ data class XrayRoutingSnapshot(
 /** Builds a minimal Xray config; it intentionally supports VLESS only in this first client stage. */
 object XrayConfigBuilder {
     const val DEFAULT_MTU = 1_500
+    private val ipv4Literal = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
 
     fun build(
         profile: VlessProfile,
         routing: XrayRoutingSnapshot = XrayRoutingSnapshot(),
         mtu: Int = DEFAULT_MTU,
+        resolvedAddress: String? = null,
     ): String {
         require(mtu in 1_280..9_000) { "MTU is outside the supported range" }
         val config = JsonObject()
@@ -52,7 +55,7 @@ object XrayConfigBuilder {
         })
 
         val outbounds = JsonArray()
-        outbounds.add(buildVlessOutbound(profile))
+        outbounds.add(buildVlessOutbound(profile, resolvedAddress))
         outbounds.add(JsonObject().apply {
             addProperty("tag", "direct")
             addProperty("protocol", "freedom")
@@ -89,15 +92,24 @@ object XrayConfigBuilder {
      * a single VLESS outbound (the core strips inbounds/routing/DNS for this call). Uses exactly
      * the same outbound builder as the real tunnel, so a passing probe exercises the same
      * transport, security and credentials.
+     *
+     * When [resolvedAddress] is supplied, Xray dials the exact IP that succeeded during Android's
+     * TCP reachability check while preserving TLS SNI and HTTP Host headers for domain servers.
      */
-    fun buildProbeConfig(profile: VlessProfile): String {
+    fun buildProbeConfig(profile: VlessProfile, resolvedAddress: String? = null): String {
         val config = JsonObject()
         config.add("log", JsonObject().apply { addProperty("loglevel", "none") })
-        config.add("outbounds", JsonArray().apply { add(buildVlessOutbound(profile)) })
+        config.add("outbounds", JsonArray().apply { add(buildVlessOutbound(profile, resolvedAddress)) })
         return config.toString()
     }
 
-    internal fun buildVlessOutbound(profile: VlessProfile): JsonObject {
+    internal fun buildVlessOutbound(profile: VlessProfile, resolvedAddress: String? = null): JsonObject {
+        val cleanResolved = resolvedAddress?.trim()?.takeIf { it.isNotEmpty() }
+        val dialAddress = cleanResolved ?: profile.server
+        val serverIsDomain = !isIpLiteral(profile.server)
+        val effectiveTlsSni = profile.serverName ?: if (cleanResolved != null && serverIsDomain) profile.server else null
+        val effectiveHost = profile.hostHeader ?: if (cleanResolved != null && serverIsDomain) profile.server else null
+
         val user = JsonObject().apply {
             addProperty("id", profile.uuid)
             addProperty("encryption", "none")
@@ -106,7 +118,7 @@ object XrayConfigBuilder {
         val settings = JsonObject().apply {
             add("vnext", JsonArray().apply {
                 add(JsonObject().apply {
-                    addProperty("address", profile.server)
+                    addProperty("address", dialAddress)
                     addProperty("port", profile.port)
                     add("users", JsonArray().apply { add(user) })
                 })
@@ -122,10 +134,10 @@ object XrayConfigBuilder {
                     addProperty("fingerprint", profile.fingerprint ?: "chrome")
                     addProperty("publicKey", profile.publicKey)
                     profile.shortId?.let { addProperty("shortId", it) }
-                    addProperty("spiderX", "/")
+                    addProperty("spiderX", profile.spiderX?.takeIf(String::isNotBlank) ?: "/")
                 })
                 "tls" -> add("tlsSettings", JsonObject().apply {
-                    profile.serverName?.let { addProperty("serverName", it) }
+                    effectiveTlsSni?.let { addProperty("serverName", it) }
                     profile.fingerprint?.let { addProperty("fingerprint", it) }
                     addProperty("allowInsecure", false)
                     if (profile.alpn.isNotEmpty()) {
@@ -136,18 +148,25 @@ object XrayConfigBuilder {
             when (profile.network) {
                 "ws" -> add("wsSettings", JsonObject().apply {
                     profile.path?.let { addProperty("path", it) }
-                    profile.hostHeader?.let { host ->
+                    effectiveHost?.let { host ->
                         add("headers", JsonObject().apply { addProperty("Host", host) })
                     }
                 })
                 "grpc" -> add("grpcSettings", JsonObject().apply {
                     profile.serviceName?.let { addProperty("serviceName", it) }
+                    profile.grpcAuthority?.let { addProperty("authority", it) }
                     addProperty("multiMode", profile.transportMode.equals("multi", ignoreCase = true))
                 })
                 "xhttp" -> add("xhttpSettings", JsonObject().apply {
-                    profile.hostHeader?.let { addProperty("host", it) }
+                    effectiveHost?.let { addProperty("host", it) }
                     profile.path?.let { addProperty("path", it) }
                     profile.transportMode?.let { addProperty("mode", it) }
+                    profile.xhttpExtraJson?.let { rawExtra ->
+                        runCatching { JsonParser.parseString(rawExtra) }
+                            .getOrNull()
+                            ?.takeIf { it.isJsonObject }
+                            ?.let { add("extra", it.asJsonObject) }
+                    }
                 })
             }
         }
@@ -159,19 +178,19 @@ object XrayConfigBuilder {
         }
     }
 
+    private fun isIpLiteral(host: String): Boolean {
+        val unbracketed = host.removePrefix("[").removeSuffix("]")
+        return unbracketed.contains(':') || ipv4Literal.matches(unbracketed)
+    }
+
     private fun buildDnsOutbound(snapshot: XrayRoutingSnapshot): JsonObject {
         val dnsRules = JsonArray()
         val userRules = normalizedUserRules(snapshot)
 
-        // The adblock exception list is a permission to resolve and use these domains.
-        // Keep it first, matching DomainPolicy's precedence over every other rule.
         if (snapshot.adBlockEnabled) {
             addDnsRule(dnsRules, normalize(snapshot.adAllowlist), action = "hijack")
         }
 
-        // User routing rules must be evaluated before adblock NXDOMAIN rules. Explicit
-        // BLOCK rules return NXDOMAIN; PROXY/DIRECT rules hijack into Xray's resolver so
-        // a matching adblock entry cannot suppress the lookup.
         userRules.forEach { rule ->
             addDnsRule(
                 dnsRules,
@@ -193,13 +212,11 @@ object XrayConfigBuilder {
 
     private fun buildRoutingRules(snapshot: XrayRoutingSnapshot): JsonArray {
         val rules = JsonArray()
-        // Keep resolver upstream queries inside the selected VLESS tunnel.
         rules.add(JsonObject().apply {
             addProperty("type", "field")
             add("inboundTag", JsonArray().apply { add("dns-proxy") })
             addProperty("outboundTag", "proxy")
         })
-        // Intercept system DNS sent to the VPN interface and pass it to Xray's DNS outbound.
         listOf("udp", "tcp").forEach { network ->
             rules.add(JsonObject().apply {
                 addProperty("type", "field")
@@ -210,9 +227,6 @@ object XrayConfigBuilder {
             })
         }
 
-        // The explicit adblock allowlist wins first. Then apply the most-specific user
-        // rule, so a user's PROXY/DIRECT decision can override an adblock entry. The
-        // remaining adblock rules run last and therefore cannot shadow that exception.
         if (snapshot.adBlockEnabled) addDomainRule(rules, normalize(snapshot.adAllowlist), "proxy")
         normalizedUserRules(snapshot).forEach { rule ->
             val tag = when (rule.action) {
@@ -233,7 +247,6 @@ object XrayConfigBuilder {
             .map { it.copy(domain = DomainPolicy.normalizeDomain(it.domain)) }
             .sortedByDescending { it.domain.length }
 
-    /** Adblock domains covered by a user allow/direct/proxy rule are not blocked. */
     private fun blockedAdDomains(
         snapshot: XrayRoutingSnapshot,
         userRules: List<DomainRule>,

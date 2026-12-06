@@ -48,4 +48,17 @@ class VlessUriParserTest {
             VlessUriParser.parse("vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@example.org:443?security=reality")
         }
     }
+
+    @Test
+    fun `accepts raw pipe brackets and bare percent inside fragment and extracts spx and extra`() {
+        val profile = VlessUriParser.parse(
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443" +
+                "?security=reality&type=xhttp&sni=yandex.ru&pbk=KEY&spx=%2Fcustom" +
+                "&host=TELEGRAM---SPAM&extra=%7B%22mode%22%3A%22auto%22%7D#RU|Fast [100%]",
+        )
+        assertEquals("RU|Fast [100%]", profile.name)
+        assertEquals("/custom", profile.spiderX)
+        assertEquals(null, profile.hostHeader)
+        assertEquals("""{"mode":"auto"}""", profile.xhttpExtraJson)
+    }
 }

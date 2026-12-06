@@ -6,8 +6,8 @@ Mike VPN — отдельный Android-клиент со своим UI, пол�
 
 - Роль: native Xray engine, вызываемый собственным `MikeVpnService` с TUN FD.
 - Upstream: https://github.com/2dust/AndroidLibXrayLite
-- Build dependency: официальный release `v26.10.31`, URL `https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.10.31/libv2ray.aar`.
-- Ожидаемый SHA-256: `2efdf731b1ed624eb1cb0d5a4d0aa95c0672e89f9702226d1ba2dc90308630b6`.
+- Build dependency: официальный release `v26.12.2`, URL `https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.12.2/libv2ray.aar`.
+- Ожидаемый SHA-256: `dbee918663f4f84d647de39858a0432af0d0f06de8df52145fe4c60e5fd2d9c2`.
 - Лицензия AndroidLibXrayLite: GNU LGPL v3; текст находится в [`licenses/AndroidLibXrayLite-LICENSE.txt`](licenses/AndroidLibXrayLite-LICENSE.txt). Соответствующий текст GNU GPL-3.0 включён в [`licenses/GPL-3.0-LICENSE.txt`](licenses/GPL-3.0-LICENSE.txt).
 - AAR не коммитится: перед `preBuild` Gradle загружает его при отсутствии/несовпадении и проверяет checksum. Локальную совместимую сборку можно использовать через `-PMIKEVPN_USE_LOCAL_LIBV2RAY=true`, положив её в `app/libs/libv2ray.aar`.
 - Локальный AAR предыдущей сборки был побайтно сверён с указанным официальным релизом (60,031,471 байт). Сам бинарный файл в этом исходном репозитории отсутствует.

@@ -151,7 +151,7 @@ class MikeVpnService : VpnService() {
         var lastMessage: String? = null
         try {
             repeat(MAX_CONNECT_ATTEMPTS) {
-                val profile = finder.find(excluded) { progress ->
+                val found = finder.find(excluded) { progress ->
                     VpnRuntimeState.publish(
                         VpnUiState(
                             phase = VpnPhase.CONNECTING,
@@ -163,20 +163,23 @@ class MikeVpnService : VpnService() {
                     )
                     updateNotification(progress.message)
                 }
+                val profile = found.profile
                 publishStep("Устанавливаем защищённое соединение")
                 try {
-                    startTunnel(profile)
-                    // The tunnel is up; make sure real traffic comes back through it.
+                    startTunnel(profile, resolvedAddress = found.resolvedIp)
+                    // Brief settle before checking the live Xray instance.
+                    delay(TUNNEL_SETTLE_DELAY_MS)
                     publishStep("Проверяем соединение")
-                    val latency = verifyRunningTunnel(attempts = 3)
+                    val latency = verifyRunningTunnel(attempts = 3, preferredUrl = found.matchedUrl)
                         ?: throw IllegalStateException("Tunnel did not carry traffic")
                     profileVault.rememberGoodUri(profile.originalUri)
                     publishConnected(profile, latency)
-                    startWatchdog(profile)
+                    startWatchdog(profile, found.matchedUrl)
                     return
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
+                    VariantDiagnostics.searchInfo("Туннель не прошёл живую проверку, пробуем следующий узел")
                     excluded += FeedParser.identity(profile)
                     profileVault.forgetGoodUri(profile.originalUri)
                     stopTunnel()
@@ -248,13 +251,13 @@ class MikeVpnService : VpnService() {
     // region watchdog
 
     /** Re-checks traffic through the live tunnel and swaps to another server if it stops working. */
-    private fun startWatchdog(profile: VlessProfile) {
+    private fun startWatchdog(profile: VlessProfile, preferredUrl: String? = null) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             var failures = 0
             delay(WATCHDOG_FIRST_DELAY_MS)
             while (isActive) {
-                val latency = verifyRunningTunnel(attempts = 1)
+                val latency = verifyRunningTunnel(attempts = 1, preferredUrl = preferredUrl)
                 if (latency != null) {
                     failures = 0
                     val current = VpnRuntimeState.state.value
@@ -280,10 +283,14 @@ class MikeVpnService : VpnService() {
     }
 
     /** Fetches a tiny HTTPS page through the running Xray instance; returns the delay or null. */
-    private suspend fun verifyRunningTunnel(attempts: Int): Long? {
+    private suspend fun verifyRunningTunnel(attempts: Int, preferredUrl: String? = null): Long? {
         val controller = coreController ?: return null
+        val urls = buildList {
+            preferredUrl?.let(::add)
+            NodeFinder.PROBE_URLS.forEach { if (it != preferredUrl) add(it) }
+        }
         repeat(attempts) { index ->
-            for (url in NodeFinder.PROBE_URLS.take(2)) {
+            for (url in urls) {
                 val delayMs = measureViaCore(controller, url)
                 if (delayMs != null) return delayMs
             }
@@ -304,7 +311,7 @@ class MikeVpnService : VpnService() {
 
     // region tunnel
 
-    private suspend fun startTunnel(profile: VlessProfile) = tunnelLock.withLock {
+    private suspend fun startTunnel(profile: VlessProfile, resolvedAddress: String? = null) = tunnelLock.withLock {
         stopTunnelLocked()
         var createdInterface: ParcelFileDescriptor? = null
         var createdController: CoreController? = null
@@ -348,6 +355,7 @@ class MikeVpnService : VpnService() {
                     adAllowlist = preferences.adAllowlist(),
                     domainRules = preferences.domainRules(),
                 ),
+                resolvedAddress = resolvedAddress,
             )
             createdController.startLoop(config, createdInterface.fd)
             if (!createdController.isRunning) throw IllegalStateException("Xray did not start")
@@ -504,8 +512,9 @@ class MikeVpnService : VpnService() {
 
         private const val CHANNEL_ID = "mike_vpn_connection"
         private const val NOTIFICATION_ID = 31
-        private const val MAX_CONNECT_ATTEMPTS = 3
-        private const val VERIFY_TIMEOUT_MS = 9_000L
+        private const val MAX_CONNECT_ATTEMPTS = 4
+        private const val TUNNEL_SETTLE_DELAY_MS = 350L
+        private const val VERIFY_TIMEOUT_MS = 15_000L
         private const val WATCHDOG_FIRST_DELAY_MS = 20_000L
         private const val WATCHDOG_INTERVAL_MS = 30_000L
         private const val WATCHDOG_RETRY_DELAY_MS = 4_000L

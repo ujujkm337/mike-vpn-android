@@ -124,4 +124,33 @@ class XrayConfigBuilderTest {
         assertEquals(false, stream.getAsJsonObject("tlsSettings").get("allowInsecure").asBoolean)
         assertEquals("/vpn", stream.getAsJsonObject("wsSettings").get("path").asString)
     }
+
+    @Test
+    fun `resolvedAddress dials exact IP while preserving TLS SNI and WS Host for domain server`() {
+        val domainTls = VlessUriParser.parse(
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@edge.example.com:443?security=tls&type=ws&path=%2Fws",
+        )
+        val json = JsonParser.parseString(
+            XrayConfigBuilder.buildProbeConfig(domainTls, resolvedAddress = "203.0.113.10"),
+        ).asJsonObject
+        val outbound = json.getAsJsonArray("outbounds")[0].asJsonObject
+        val vnext = outbound.getAsJsonObject("settings").getAsJsonArray("vnext")[0].asJsonObject
+        val stream = outbound.getAsJsonObject("streamSettings")
+        assertEquals("203.0.113.10", vnext.get("address").asString)
+        assertEquals("edge.example.com", stream.getAsJsonObject("tlsSettings").get("serverName").asString)
+        assertEquals("edge.example.com", stream.getAsJsonObject("wsSettings").getAsJsonObject("headers").get("Host").asString)
+    }
+
+    @Test
+    fun `probe config forwards custom spiderX and xhttp extra object`() {
+        val xhttpProfile = VlessUriParser.parse(
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443" +
+                "?security=reality&type=xhttp&sni=yandex.ru&pbk=KEY&spx=%2Fxyz" +
+                "&path=%2Fxp&extra=%7B%22scMaxEachPostBytes%22%3A1000000%7D",
+        )
+        val json = JsonParser.parseString(XrayConfigBuilder.buildProbeConfig(xhttpProfile)).asJsonObject
+        val stream = json.getAsJsonArray("outbounds")[0].asJsonObject.getAsJsonObject("streamSettings")
+        assertEquals("/xyz", stream.getAsJsonObject("realitySettings").get("spiderX").asString)
+        assertEquals(1000000, stream.getAsJsonObject("xhttpSettings").getAsJsonObject("extra").get("scMaxEachPostBytes").asInt)
+    }
 }

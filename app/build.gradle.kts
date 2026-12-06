@@ -9,7 +9,7 @@ plugins {
 }
 
 val libv2rayFile = layout.projectDirectory.file("libs/libv2ray.aar")
-val libv2raySha256 = "2efdf731b1ed624eb1cb0d5a4d0aa95c0672e89f9702226d1ba2dc90308630b6"
+val libv2raySha256 = "dbee918663f4f84d647de39858a0432af0d0f06de8df52145fe4c60e5fd2d9c2"
 val useLocalLibv2ray = providers.gradleProperty("MIKEVPN_USE_LOCAL_LIBV2RAY").orNull == "true"
 val configuredAbis = providers.gradleProperty("ABI_FILTERS").orNull
     ?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
@@ -45,7 +45,7 @@ val downloadLibv2ray = tasks.register("downloadLibv2ray") {
         }
         target.parentFile.mkdirs()
         val temporary = File(target.parentFile, "libv2ray.aar.download")
-        val connection = (URI.create("https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.10.31/libv2ray.aar").toURL()
+        val connection = (URI.create("https://github.com/2dust/AndroidLibXrayLite/releases/download/v26.12.2/libv2ray.aar").toURL()
             .openConnection() as HttpURLConnection).apply {
             connectTimeout = 30_000
             readTimeout = 180_000
@@ -81,8 +81,8 @@ android {
         applicationId = "com.mikevpn.client"
         minSdk = 24
         targetSdk = 37
-        versionCode = 3_002_000
-        versionName = "3.2.0"
+        versionCode = 3_003_000
+        versionName = "3.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += configuredAbis

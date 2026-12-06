@@ -68,6 +68,48 @@ jobs:
           (cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      - name: Verify APK packaging, signatures, 16 KB alignment and DEX isolation
+        run: |
+          python3 - <<'PY'
+          import os, struct, subprocess, zipfile
+
+          version = os.environ["VERSION"]
+          consumer = f"dist/MikeVPN-{version}.apk"
+          admin = f"dist/MikeVPN-{version}-admin-debug.apk"
+          bt = sorted(os.listdir(os.path.join(os.environ["ANDROID_HOME"], "build-tools")))[-1]
+          bt_dir = os.path.join(os.environ["ANDROID_HOME"], "build-tools", bt)
+
+          for label, apk, expected_pkg in [
+              ("consumer", consumer, "com.mikevpn.client"),
+              ("admin", admin, "com.mikevpn.client.debug"),
+          ]:
+              out = subprocess.check_output([f"{bt_dir}/aapt2", "dump", "badging", apk], text=True)
+              first = out.splitlines()[0]
+              print(f"[{label}] {first}")
+              assert f"name='{expected_pkg}'" in first, f"Unexpected package in {apk}: {first}"
+              sig = subprocess.check_output([f"{bt_dir}/apksigner", "verify", "--print-certs", apk], text=True)
+              print(f"[{label}] {sig.splitlines()[0]}")
+              with zipfile.ZipFile(apk) as z:
+                  abis = sorted({n.split("/")[1] for n in z.namelist() if n.startswith("lib/") and n.count("/") >= 2})
+                  print(f"[{label}] ABIs: {abis}")
+                  assert abis == ["arm64-v8a"], f"Unexpected ABIs: {abis}"
+                  elf = z.read("lib/arm64-v8a/libgojni.so")
+                  e_phoff = struct.unpack_from("<Q", elf, 32)[0]
+                  e_phentsize, e_phnum = struct.unpack_from("<HH", elf, 54)
+                  for i in range(e_phnum):
+                      off = e_phoff + i * e_phentsize
+                      if struct.unpack_from("<I", elf, off)[0] == 1:
+                          p_align = struct.unpack_from("<Q", elf, off + 48)[0]
+                          assert p_align >= 0x4000, f"ELF PT_LOAD not 16 KB aligned: {hex(p_align)}"
+                  if label == "consumer":
+                      dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+                      for forbidden in (b"ENGINEERING CONSOLE", b"POLICY SIMULATOR", b"LOCAL SELF-CHECK"):
+                          assert forbidden not in dex, f"Admin marker leaked into consumer DEX: {forbidden!r}"
+                      for required in (b"Llibv2ray/Libv2ray;", b"measureOutboundDelay", b"Lgo/Seq;"):
+                          assert required in dex, f"Required native symbol missing from consumer DEX: {required!r}"
+          print("All APK packaging and DEX isolation checks passed.")
+          PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: MikeVPN-${{ env.VERSION }}
@@ -80,5 +122,5 @@ jobs:
           TAG="v${VERSION}"
           gh release delete "$TAG" --yes --cleanup-tag || true
           gh release create "$TAG" dist/* --title "Mike VPN ${VERSION}" \
-            --notes "Одна кнопка «Подключиться». Приложение само загружает проверенный список серверов и локально находит рабочий ключ." \
+            --notes "Одна кнопка «Подключиться». Исправлен автоподбор серверов: убран нерабочий HTTPS-endpoint msftconnecttest, проверяются все проверенные узлы (без обрезки на первых 80), добавлено перемешивание RU-SNI/whitelist и non-Cloudflare серверов, TCP-предфильтр с передачей точного IP в Xray, ограниченный пул потоков с терпеливыми таймаутами (14/20 с), проверка всех HTTPS-адресов после запуска туннеля и обновлённое ядро AndroidLibXrayLite v26.12.2 (Xray-core v26.11.9)." \
             --target "${GITHUB_SHA}"

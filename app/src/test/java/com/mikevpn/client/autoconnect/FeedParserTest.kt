@@ -86,4 +86,33 @@ class FeedParserTest {
         assertFalse(ordered[2].verified)
         assertEquals("1.1.1.1", ordered[2].profile.server)
     }
+
+    @Test
+    fun `order interleaves RU whitelist verified links ahead of Cloudflare saturation`() {
+        val cfNodes = (1..10).joinToString(",") { i ->
+            """{"tier":0,"verified":true,"latency_ms":${50 + i},"cf_sni":true,"uri":"vless://$uuid1@10.1.0.$i:443?security=tls&type=ws&sni=www.cloudflare.com#cf$i"}"""
+        }
+        val wlNodes = (1..4).joinToString(",") { i ->
+            """{"tier":0,"verified":true,"latency_ms":${2200 + i},"ru_sni":true,"whitelist":true,"uri":"vless://$uuid1@10.2.0.$i:443?security=reality&type=tcp&sni=yandex.ru&pbk=KEY#wl$i"}"""
+        }
+        val parsed = FeedParser.parse("""{"schema_version":3,"nodes":[$cfNodes,$wlNodes]}""")
+        val ordered = FeedParser.order(parsed, emptyList(), emptySet(), Random(7))
+        assertEquals(14, ordered.size)
+        val top6Servers = ordered.take(6).map { it.profile.server }
+        assertTrue(top6Servers.count { it.startsWith("10.2.0.") } >= 4)
+    }
+
+    @Test
+    fun `parse detects ru_sni and cf_sni automatically from SNI`() {
+        val body = """{"schema_version":3,"nodes":[
+            {"tier":0,"uri":"vless://$uuid1@10.3.0.1:443?security=reality&type=tcp&sni=ads.x5.ru&pbk=KEY#x5"},
+            {"tier":0,"uri":"vless://$uuid1@10.3.0.2:443?security=tls&type=ws&sni=test.pages.dev#cf"}
+        ]}"""
+        val parsed = FeedParser.parse(body)
+        assertTrue(parsed[0].ruSni)
+        assertTrue(parsed[0].whitelist)
+        assertFalse(parsed[0].cfSni)
+        assertTrue(parsed[1].cfSni)
+        assertFalse(parsed[1].ruSni)
+    }
 }

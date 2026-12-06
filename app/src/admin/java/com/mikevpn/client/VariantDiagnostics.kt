@@ -36,6 +36,7 @@ internal object VariantDiagnostics {
         "Запуск завершился ошибкой: ${safeReason?.take(100) ?: "детали не записаны"}; URI и UUID не записываются",
     )
     fun manualCheck() = append(DiagnosticLevel.INFO, "CHECK", "Запущена локальная проверка устройства")
+    fun searchInfo(summary: String) = append(DiagnosticLevel.INFO, "AUTO", summary.take(140))
 
     fun blocklistLoaded(domainCount: Int, stale: Boolean, fromCache: Boolean) {
         val level = if (domainCount == 0 || stale) DiagnosticLevel.WARNING else DiagnosticLevel.INFO

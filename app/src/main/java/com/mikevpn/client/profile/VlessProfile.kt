@@ -19,4 +19,7 @@ data class VlessProfile(
     val transportMode: String?,
     val alpn: List<String>,
     val originalUri: String,
+    val spiderX: String? = null,
+    val grpcAuthority: String? = null,
+    val xhttpExtraJson: String? = null,
 )

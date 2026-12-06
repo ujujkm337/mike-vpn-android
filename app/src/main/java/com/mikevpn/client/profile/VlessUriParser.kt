@@ -1,5 +1,6 @@
 package com.mikevpn.client.profile
 
+import com.google.gson.JsonParser
 import java.net.IDN
 import java.net.URI
 import java.net.URLDecoder
@@ -9,12 +10,20 @@ import java.util.UUID
 /** Strict parser for common VLESS URI forms used by the public feed and manual import. */
 object VlessUriParser {
     private val supportedNetworks = setOf("tcp", "ws", "grpc", "xhttp")
+    private val hostHeaderPattern = Regex("^[A-Za-z0-9._:-]{1,253}$")
+    private val barePercentPattern = Regex("%(?![0-9a-fA-F]{2})")
 
     fun parse(raw: String): VlessProfile {
         val input = raw.trim()
         require(input.length in 1..8_192) { "VLESS link is empty or too long" }
+        // Split off #fragment before java.net.URI parsing so raw '|', brackets, spaces or emojis
+        // in community remark tags do not reject otherwise valid VLESS links.
+        val hashIndex = input.indexOf('#')
+        val corePart = if (hashIndex >= 0) input.substring(0, hashIndex) else input
+        val rawFragment = if (hashIndex >= 0) input.substring(hashIndex + 1) else null
+
         val uri = try {
-            URI(input)
+            URI(corePart)
         } catch (_: Exception) {
             throw IllegalArgumentException("Invalid VLESS link")
         }
@@ -32,25 +41,29 @@ object VlessUriParser {
         require(port in 1..65_535) { "VLESS port is invalid" }
 
         val query = parseQuery(uri.rawQuery.orEmpty())
-        val encryption = query["encryption"]
+        val encryption = query["encryption"]?.trim()
         require(encryption.isNullOrBlank() || encryption == "none") { "Unsupported VLESS encryption" }
-        val network = when (query["type"]?.lowercase().orEmpty()) {
+        val network = when (query["type"]?.trim()?.lowercase().orEmpty()) {
             "", "tcp", "raw" -> "tcp"
-            else -> query["type"]!!.lowercase()
+            else -> query["type"]!!.trim().lowercase()
         }
         require(network in supportedNetworks) { "Unsupported VLESS transport: $network" }
-        val security = query["security"]?.lowercase().orEmpty().ifBlank { "none" }
+        val security = query["security"]?.trim()?.lowercase().orEmpty().ifBlank { "none" }
         require(security in setOf("none", "tls", "reality")) { "Unsupported VLESS security: $security" }
         val serverName = query["sni"]?.trim()?.takeIf(String::isNotEmpty)
         val publicKey = query["pbk"]?.trim()?.takeIf(String::isNotEmpty)
         val shortId = query["sid"]?.trim()?.takeIf(String::isNotEmpty)
+        val spiderX = query["spx"]?.trim()?.takeIf(String::isNotEmpty)
         if (security == "reality") {
             require(!serverName.isNullOrBlank()) { "Reality link is missing SNI" }
             require(!publicKey.isNullOrBlank()) { "Reality link is missing its public key" }
         }
-        val rawName = uri.rawFragment?.let(::percentDecode)?.trim().orEmpty()
+        val rawName = rawFragment?.let(::percentDecode)?.trim().orEmpty()
         val name = rawName.take(80).ifBlank { "$server:$port" }
         val alpn = query["alpn"]?.split(',')?.map(String::trim)?.filter(String::isNotEmpty).orEmpty()
+        val hostHeader = cleanHostHeader(query["host"])
+        val grpcAuthority = cleanHostHeader(query["authority"])
+        val xhttpExtraJson = parseXhttpExtra(query["extra"])
 
         return VlessProfile(
             name = name,
@@ -65,12 +78,32 @@ object VlessUriParser {
             shortId = shortId,
             flow = query["flow"]?.trim()?.takeIf(String::isNotEmpty),
             path = query["path"]?.takeIf(String::isNotEmpty),
-            hostHeader = query["host"]?.takeIf(String::isNotEmpty),
-            serviceName = query["servicename"]?.takeIf(String::isNotEmpty),
-            transportMode = query["mode"]?.takeIf(String::isNotEmpty),
+            hostHeader = hostHeader,
+            serviceName = query["servicename"]?.trim()?.takeIf(String::isNotEmpty),
+            transportMode = query["mode"]?.trim()?.takeIf(String::isNotEmpty),
             alpn = alpn,
             originalUri = input,
+            spiderX = spiderX,
+            grpcAuthority = grpcAuthority,
+            xhttpExtraJson = xhttpExtraJson,
         )
+    }
+
+    private fun cleanHostHeader(raw: String?): String? {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty()) return null
+        // Drop Telegram-channel spam injected into host= parameters in some public subscription feeds.
+        if (!hostHeaderPattern.matches(value) || "---" in value) return null
+        return value
+    }
+
+    private fun parseXhttpExtra(raw: String?): String? {
+        val value = raw?.trim().orEmpty()
+        if (value.isEmpty() || value == "null") return null
+        return runCatching {
+            val element = JsonParser.parseString(value)
+            if (element.isJsonObject && element.asJsonObject.size() > 0) element.asJsonObject.toString() else null
+        }.getOrNull()
     }
 
     private fun parseQuery(raw: String): Map<String, String> {
@@ -84,6 +117,8 @@ object VlessUriParser {
         }.toMap()
     }
 
-    private fun percentDecode(value: String): String =
-        URLDecoder.decode(value.replace("+", "%2B"), StandardCharsets.UTF_8)
+    private fun percentDecode(value: String): String {
+        val safe = barePercentPattern.replace(value.replace("+", "%2B"), "%25")
+        return URLDecoder.decode(safe, StandardCharsets.UTF_8)
+    }
 }
