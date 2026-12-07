@@ -41,14 +41,12 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -73,6 +71,7 @@ import androidx.core.content.ContextCompat
 import com.mikevpn.client.data.CommunityFeedRepository
 import com.mikevpn.client.data.MikeVpnAppState
 import com.mikevpn.client.engine.MikeVpnService
+import com.mikevpn.client.engine.MikeVpnTileService
 import com.mikevpn.client.engine.VpnPhase
 import com.mikevpn.client.engine.VpnRuntimeState
 import com.mikevpn.client.engine.VpnUiState
@@ -93,7 +92,21 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
+        handleTileIntent(intent)
         setContent { VariantRoot() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTileIntent(intent)
+    }
+
+    private fun handleTileIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(MikeVpnTileService.EXTRA_TILE_AUTO_CONNECT, false) == true) {
+            intent.removeExtra(MikeVpnTileService.EXTRA_TILE_AUTO_CONNECT)
+            VpnRuntimeState.requestAutoConnectFromTile()
+        }
     }
 }
 
@@ -191,6 +204,22 @@ internal fun MikeVpnHome() {
             pendingChanges = false
         } else {
             vpnPermissionLauncher.launch(permissionIntent)
+        }
+    }
+
+    val tileAutoConnectReq by VpnRuntimeState.autoConnectRequests.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(tileAutoConnectReq) {
+        if (VpnRuntimeState.consumeAutoConnectFromTile() &&
+            (vpnState.phase == VpnPhase.DISCONNECTED || vpnState.phase == VpnPhase.ERROR)
+        ) {
+            pendingAutoConnect = true
+            val prepare = VpnService.prepare(context)
+            if (prepare == null) {
+                pendingAutoConnect = false
+                launchAutoConnectService(context)
+            } else {
+                vpnPermissionLauncher.launch(prepare)
+            }
         }
     }
 
@@ -323,12 +352,14 @@ internal fun MikeVpnHome() {
         ServerDialog(selectedProfile = selectedProfile, onSelect = ::selectProfile, onDismiss = { showServers = false })
     }
     if (showApps) {
-        AppRoutingDialog(
-            context = context,
+        AppRoutingSheet(
             initialMode = appMode,
-            initialSelection = selectedPackages,
-            onSave = { mode, packages ->
-                settingsStore.saveAppRouting(mode, packages)
+            initialSelectedPackages = selectedPackages,
+            initialAutoExcludeRu = settings.autoExcludeRussianApps,
+            initialRuOptOut = settings.russianPresetOptOut,
+            showPackageNames = true,
+            onSave = { mode, packages, autoRu, optOut ->
+                settingsStore.saveAppRouting(mode, packages, autoRu, optOut)
                 if (vpnState.phase == VpnPhase.CONNECTED) pendingChanges = true
                 showApps = false
             },
@@ -788,88 +819,6 @@ private fun ServerDialog(
     )
 }
 
-private data class AppChoice(val packageName: String, val label: String)
-
-@Composable
-private fun AppRoutingDialog(
-    context: Context,
-    initialMode: AppRoutingMode,
-    initialSelection: Set<String>,
-    onSave: (AppRoutingMode, Set<String>) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var mode by remember { mutableStateOf(initialMode) }
-    var selected by remember { mutableStateOf(initialSelection) }
-    var apps by remember { mutableStateOf(emptyList<AppChoice>()) }
-    var loading by remember { mutableStateOf(true) }
-
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        apps = withContext(Dispatchers.IO) { loadLaunchableApps(context) }
-        loading = false
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Маршрутизация приложений") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeOption(
-                    selected = mode == AppRoutingMode.ALL_EXCEPT_SELECTED,
-                    title = "Все через VPN, кроме выбранных",
-                    onClick = { mode = AppRoutingMode.ALL_EXCEPT_SELECTED },
-                )
-                ModeOption(
-                    selected = mode == AppRoutingMode.ONLY_SELECTED,
-                    title = "Только выбранные через VPN",
-                    onClick = { mode = AppRoutingMode.ONLY_SELECTED },
-                )
-                Text("Android применяет один режим за раз. Изменения потребуют переподключения.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (loading) {
-                    CircularProgressIndicator()
-                } else {
-                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                        items(apps, key = { it.packageName }) { app ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    selected = if (app.packageName in selected) selected - app.packageName else selected + app.packageName
-                                },
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = app.packageName in selected,
-                                    onCheckedChange = { checked -> selected = if (checked) selected + app.packageName else selected - app.packageName },
-                                )
-                                Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                                    Text(app.label, style = MaterialTheme.typography.bodyMedium)
-                                    Text(app.packageName, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onSave(mode, selected) },
-                enabled = !loading && (mode != AppRoutingMode.ONLY_SELECTED || selected.isNotEmpty()),
-            ) { Text("Сохранить") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
-    )
-}
-
-@Composable
-private fun ModeOption(selected: Boolean, title: String, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = onClick)
-        Text(title)
-    }
-}
-
 @Composable
 private fun DomainRulesDialog(
     initialRules: List<DomainRule>,
@@ -974,21 +923,6 @@ private fun AdAllowlistDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
     )
-}
-
-@Suppress("DEPRECATION")
-private fun loadLaunchableApps(context: Context): List<AppChoice> {
-    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-    val packageManager = context.packageManager
-    return packageManager.queryIntentActivities(intent, 0)
-        .mapNotNull { info ->
-            val name = info.activityInfo?.packageName ?: return@mapNotNull null
-            if (name == context.packageName) return@mapNotNull null
-            val label = runCatching { info.loadLabel(packageManager).toString() }.getOrNull()?.takeIf(String::isNotBlank) ?: name
-            AppChoice(name, label)
-        }
-        .distinctBy { it.packageName }
-        .sortedBy { it.label.lowercase() }
 }
 
 private fun launchAutoConnectService(context: Context) {

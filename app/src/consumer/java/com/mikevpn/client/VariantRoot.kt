@@ -2,9 +2,12 @@ package com.mikevpn.client
 
 import android.Manifest
 import android.app.Activity
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.net.VpnService
 import android.os.Build
 import android.os.SystemClock
@@ -91,10 +94,15 @@ import com.mikevpn.client.autoconnect.VerifiedServerScanner
 import com.mikevpn.client.autoconnect.VerifiedServerStore
 import com.mikevpn.client.data.MikeVpnPreferences
 import com.mikevpn.client.engine.MikeVpnService
+import com.mikevpn.client.engine.MikeVpnTileService
 import com.mikevpn.client.engine.VpnPhase
 import com.mikevpn.client.engine.VpnRuntimeState
 import com.mikevpn.client.engine.VpnUiState
+import com.mikevpn.client.policy.AppRoutingMode
+import com.mikevpn.client.policy.RussianAppBypassPresets
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /** User-facing build: one-button smart auto-connect, whitelist bypass toggle and verified picker. */
 @Composable
@@ -145,14 +153,44 @@ private fun ConsumerHome() {
 
     var whitelistBypass by remember { mutableStateOf(preferences.isWhitelistBypassEnabled()) }
     var adBlock by remember { mutableStateOf(preferences.isAdBlockEnabled()) }
+    var appMode by remember { mutableStateOf(preferences.appRoutingMode()) }
+    var selectedPackages by remember { mutableStateOf(preferences.selectedPackages()) }
+    var autoExcludeRu by remember { mutableStateOf(preferences.isAutoExcludeRussianApps()) }
+    var ruOptOut by remember { mutableStateOf(preferences.russianPresetOptOut()) }
+    var routingSignature by remember { mutableStateOf(preferences.appRoutingConfigSignature()) }
+    var installedPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var tileAdded by remember { mutableStateOf(preferences.isQsTileAdded()) }
     var showLicenses by remember { mutableStateOf(false) }
     var showServers by remember { mutableStateOf(false) }
+    var showApps by remember { mutableStateOf(false) }
     var lastTapMs by remember { mutableLongStateOf(0L) }
     var pendingCommand by remember { mutableStateOf<PendingVpnCommand>(PendingVpnCommand.AutoConnect) }
 
+    LaunchedEffect(showApps) {
+        if (!showApps) {
+            installedPackages = withContext(Dispatchers.IO) { loadInstalledLaunchablePackages(context) }
+            tileAdded = preferences.isQsTileAdded()
+        }
+    }
+
+    val effectiveAppCount = remember(appMode, selectedPackages, autoExcludeRu, ruOptOut, installedPackages) {
+        if (installedPackages.isEmpty()) {
+            selectedPackages.size
+        } else {
+            RussianAppBypassPresets.resolveEffectivePackages(
+                mode = appMode,
+                manualSelected = selectedPackages,
+                autoExcludeRussianApps = autoExcludeRu,
+                russianPresetOptOut = ruOptOut,
+                installedPackages = installedPackages,
+            ).count { it in installedPackages }
+        }
+    }
+
     val hasPendingApply = vpn.phase == VpnPhase.CONNECTED && (
         (vpn.activeWhitelistBypass != null && vpn.activeWhitelistBypass != whitelistBypass) ||
-            (vpn.activeAdBlock != null && vpn.activeAdBlock != adBlock)
+            (vpn.activeAdBlock != null && vpn.activeAdBlock != adBlock) ||
+            (vpn.activeAppRoutingSignature != null && vpn.activeAppRoutingSignature != routingSignature)
         )
 
     fun allowTap(): Boolean {
@@ -195,6 +233,15 @@ private fun ConsumerHome() {
             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             prepareAndRun(cmd)
+        }
+    }
+
+    val tileAutoConnectReq by VpnRuntimeState.autoConnectRequests.collectAsState()
+    LaunchedEffect(tileAutoConnectReq) {
+        if (VpnRuntimeState.consumeAutoConnectFromTile() &&
+            (vpn.phase == VpnPhase.DISCONNECTED || vpn.phase == VpnPhase.ERROR)
+        ) {
+            launchWithPermissions(PendingVpnCommand.AutoConnect)
         }
     }
 
@@ -264,13 +311,13 @@ private fun ConsumerHome() {
                     Brand(whitelistActive = whitelistBypass)
 
                     Column(
-                        modifier = Modifier.padding(vertical = 14.dp),
+                        modifier = Modifier.padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         StatusHeadline(vpn, whitelistBypass)
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(6.dp))
                         PowerButton(phase = vpn.phase, accent = accent, onClick = onPress)
-                        Spacer(Modifier.height(14.dp))
+                        Spacer(Modifier.height(10.dp))
                         StatusDetails(
                             state = vpn,
                             accent = accent,
@@ -314,12 +361,21 @@ private fun ConsumerHome() {
                             accent = accent,
                             onClick = { showServers = true },
                         )
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(8.dp))
+                        AppsRow(
+                            mode = appMode,
+                            effectiveCount = effectiveAppCount,
+                            autoExcludeRu = autoExcludeRu,
+                            accent = accent,
+                            onClick = { showApps = true },
+                        )
+                        Spacer(Modifier.height(8.dp))
                         QuickSettingsCard(
                             whitelistBypass = whitelistBypass,
                             onWhitelistChange = { enabled ->
                                 whitelistBypass = enabled
                                 preferences.setWhitelistBypassEnabled(enabled)
+                                MikeVpnTileService.requestUpdate(context)
                                 if (scanState.isScanning && scanState.whitelistOnly != enabled) {
                                     VerifiedServerScanner.stop()
                                 }
@@ -331,23 +387,48 @@ private fun ConsumerHome() {
                             },
                             accent = accent,
                         )
-                        Spacer(Modifier.height(12.dp))
+                        Spacer(Modifier.height(10.dp))
                         Text(
                             text = "Серверы подбираются автоматически из открытого каталога сообщества. Они не принадлежат Mike VPN и не гарантируют приватность.",
                             color = Ink.Muted,
                             fontSize = 11.sp,
-                            lineHeight = 15.sp,
+                            lineHeight = 14.sp,
                             textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Открытые лицензии · v${BuildConfig.VERSION_NAME}",
-                            color = Ink.Muted.copy(alpha = 0.85f),
-                            fontSize = 11.sp,
-                            modifier = Modifier
-                                .clickable { showLicenses = true }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !tileAdded) {
+                                Text(
+                                    text = "+ Кнопка в шторку",
+                                    color = Accent.Whitelist.copy(alpha = 0.9f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clickable {
+                                            requestAddQuickSettingsTile(context) { added ->
+                                                if (added) {
+                                                    preferences.setQsTileAdded(true)
+                                                    tileAdded = true
+                                                    Toast.makeText(context, "Кнопка добавлена в шторку", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                )
+                                Text("·", color = Ink.Muted, fontSize = 11.sp)
+                            }
+                            Text(
+                                text = "Открытые лицензии · v${BuildConfig.VERSION_NAME}",
+                                color = Ink.Muted.copy(alpha = 0.85f),
+                                fontSize = 11.sp,
+                                modifier = Modifier
+                                    .clickable { showLicenses = true }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -377,6 +458,24 @@ private fun ConsumerHome() {
                 },
                 onStopScan = { VerifiedServerScanner.stop() },
                 onDismiss = { showServers = false },
+            )
+        }
+        if (showApps) {
+            AppRoutingSheet(
+                initialMode = appMode,
+                initialSelectedPackages = selectedPackages,
+                initialAutoExcludeRu = autoExcludeRu,
+                initialRuOptOut = ruOptOut,
+                onSave = { mode, packages, autoRu, optOut ->
+                    preferences.saveAppRouting(mode, packages, autoRu, optOut)
+                    appMode = mode
+                    selectedPackages = packages
+                    autoExcludeRu = autoRu
+                    ruOptOut = optOut
+                    routingSignature = preferences.appRoutingConfigSignature()
+                    showApps = false
+                },
+                onDismiss = { showApps = false },
             )
         }
         if (showLicenses) {
@@ -496,7 +595,7 @@ private fun PowerButton(phase: VpnPhase, accent: Color, onClick: () -> Unit) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             modifier = Modifier
-                .size(216.dp)
+                .size(194.dp)
                 .scale(scale)
                 .semantics {
                     contentDescription = description
@@ -591,7 +690,7 @@ private fun StatusDetails(
     onOpenServers: () -> Unit,
     onSwitchServer: () -> Unit,
 ) {
-    Box(modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp), contentAlignment = Alignment.TopCenter) {
+    Box(modifier = Modifier.fillMaxWidth().heightIn(min = 82.dp), contentAlignment = Alignment.TopCenter) {
         when (state.phase) {
             VpnPhase.CONNECTING -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 LinearProgressIndicator(
@@ -780,6 +879,68 @@ private fun ServersRow(
 }
 
 @Composable
+private fun AppsRow(
+    mode: AppRoutingMode,
+    effectiveCount: Int,
+    autoExcludeRu: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+) {
+    val dotColor = when {
+        mode == AppRoutingMode.ONLY_SELECTED -> Accent.Idle
+        effectiveCount > 0 -> Accent.Whitelist
+        else -> accent
+    }
+    val subtitle = when {
+        mode == AppRoutingMode.ONLY_SELECTED && effectiveCount > 0 ->
+            "Только выбранные ($effectiveCount) через VPN"
+        mode == AppRoutingMode.ONLY_SELECTED ->
+            "Выберите приложения для VPN"
+        effectiveCount > 0 && autoExcludeRu ->
+            "Без VPN: $effectiveCount · банки, маркет, гос"
+        effectiveCount > 0 ->
+            "Без VPN: $effectiveCount (ручной выбор)"
+        autoExcludeRu ->
+            "Автоисключение РФ-сервисов включено"
+        else ->
+            "Все приложения работают через VPN"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(18.dp))
+            .background(Color.White.copy(alpha = 0.045f), RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(9.dp).background(dotColor, CircleShape))
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text("Приложения", color = Ink.Primary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = Ink.Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(dotColor.copy(alpha = 0.14f))
+                .border(1.dp, dotColor.copy(alpha = 0.35f), RoundedCornerShape(50))
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = if (effectiveCount > 0) "$effectiveCount ▸" else "Настроить ▸",
+                color = dotColor,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+@Composable
 private fun QuickSettingsCard(
     whitelistBypass: Boolean,
     onWhitelistChange: (Boolean) -> Unit,
@@ -866,4 +1027,21 @@ private fun startConnectVerified(context: Context, serverId: String) {
             .setAction(MikeVpnService.ACTION_CONNECT_VERIFIED)
             .putExtra(MikeVpnService.EXTRA_SERVER_ID, serverId),
     )
+}
+
+private fun requestAddQuickSettingsTile(context: Context, onResult: (added: Boolean) -> Unit) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val manager = runCatching { context.getSystemService(StatusBarManager::class.java) }.getOrNull() ?: return
+    runCatching {
+        manager.requestAddTileService(
+            ComponentName(context, MikeVpnTileService::class.java),
+            context.getString(R.string.app_name),
+            Icon.createWithResource(context, R.drawable.ic_vpn_status),
+            ContextCompat.getMainExecutor(context),
+        ) { resultCode ->
+            val added = resultCode == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED ||
+                resultCode == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
+            onResult(added)
+        }
+    }
 }

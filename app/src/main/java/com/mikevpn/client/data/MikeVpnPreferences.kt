@@ -7,6 +7,7 @@ import com.mikevpn.client.policy.AppRoutingMode
 import com.mikevpn.client.policy.AppRoutingPolicy
 import com.mikevpn.client.policy.DomainPolicy
 import com.mikevpn.client.policy.DomainRule
+import com.mikevpn.client.policy.RussianAppBypassPresets
 
 /** Non-secret user preferences. Imported VLESS credentials are stored separately in ProfileVault. */
 class MikeVpnPreferences(context: Context) {
@@ -32,13 +33,58 @@ class MikeVpnPreferences(context: Context) {
 
     fun selectedPackages(): Set<String> = prefs.getStringSet(KEY_SELECTED_PACKAGES, emptySet())?.toSet().orEmpty()
 
+    /** Automatically bypass popular Russian banks, marketplaces, gov portals & local services. */
+    fun isAutoExcludeRussianApps(): Boolean = prefs.getBoolean(KEY_AUTO_EXCLUDE_RU_APPS, true)
+
+    fun setAutoExcludeRussianApps(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_EXCLUDE_RU_APPS, enabled).apply()
+    }
+
+    /** Russian preset packages the user explicitly chose to route THROUGH the VPN. */
+    fun russianPresetOptOut(): Set<String> = prefs.getStringSet(KEY_RU_PRESET_OPT_OUT, emptySet())?.toSet().orEmpty()
+
     fun appRoutingPolicy(): AppRoutingPolicy = AppRoutingPolicy(appRoutingMode(), selectedPackages())
 
-    fun saveAppRouting(mode: AppRoutingMode, packageNames: Set<String>) {
+    /** Resolves the live policy including auto-excluded Russian apps among [installedPackages]. */
+    fun effectiveAppRoutingPolicy(installedPackages: Collection<String>): AppRoutingPolicy {
+        val mode = appRoutingMode()
+        val effective = RussianAppBypassPresets.resolveEffectivePackages(
+            mode = mode,
+            manualSelected = selectedPackages(),
+            autoExcludeRussianApps = isAutoExcludeRussianApps(),
+            russianPresetOptOut = russianPresetOptOut(),
+            installedPackages = installedPackages,
+        )
+        return AppRoutingPolicy(mode, effective)
+    }
+
+    /** Stable fingerprint of saved app-routing preferences for "reconnect to apply" indicator. */
+    fun appRoutingConfigSignature(): Int {
+        var hash = appRoutingMode().ordinal
+        hash = 31 * hash + isAutoExcludeRussianApps().hashCode()
+        hash = 31 * hash + selectedPackages().sorted().hashCode()
+        hash = 31 * hash + russianPresetOptOut().sorted().hashCode()
+        return hash
+    }
+
+    fun saveAppRouting(
+        mode: AppRoutingMode,
+        packageNames: Set<String>,
+        autoExcludeRussianApps: Boolean = isAutoExcludeRussianApps(),
+        russianPresetOptOut: Set<String> = russianPresetOptOut(),
+    ) {
         prefs.edit()
             .putString(KEY_APP_MODE, mode.name)
             .putStringSet(KEY_SELECTED_PACKAGES, packageNames.toSet())
+            .putBoolean(KEY_AUTO_EXCLUDE_RU_APPS, autoExcludeRussianApps)
+            .putStringSet(KEY_RU_PRESET_OPT_OUT, russianPresetOptOut.toSet())
             .apply()
+    }
+
+    fun isQsTileAdded(): Boolean = prefs.getBoolean(KEY_QS_TILE_ADDED, false)
+
+    fun setQsTileAdded(added: Boolean) {
+        prefs.edit().putBoolean(KEY_QS_TILE_ADDED, added).apply()
     }
 
     fun adAllowlist(): Set<String> = prefs.getStringSet(KEY_AD_ALLOWLIST, emptySet())?.toSet().orEmpty()
@@ -74,6 +120,9 @@ class MikeVpnPreferences(context: Context) {
         private const val KEY_WHITELIST_BYPASS = "whitelist_bypass_enabled"
         private const val KEY_APP_MODE = "app_routing_mode"
         private const val KEY_SELECTED_PACKAGES = "selected_packages"
+        private const val KEY_AUTO_EXCLUDE_RU_APPS = "auto_exclude_ru_apps"
+        private const val KEY_RU_PRESET_OPT_OUT = "ru_preset_opt_out"
+        private const val KEY_QS_TILE_ADDED = "qs_tile_added"
         private const val KEY_AD_ALLOWLIST = "ad_allowlist"
         private const val KEY_DOMAIN_RULES = "domain_rules"
     }

@@ -32,9 +32,21 @@ internal class MikeVpnAppState(context: Context) {
         mutableState.update { it.copy(whitelistBypassEnabled = enabled) }
     }
 
-    fun saveAppRouting(mode: AppRoutingMode, selectedPackages: Set<String>) {
-        preferences.saveAppRouting(mode, selectedPackages)
-        mutableState.update { it.copy(appRoutingMode = mode, selectedPackages = selectedPackages.toSet()) }
+    fun saveAppRouting(
+        mode: AppRoutingMode,
+        selectedPackages: Set<String>,
+        autoExcludeRussianApps: Boolean = preferences.isAutoExcludeRussianApps(),
+        russianPresetOptOut: Set<String> = preferences.russianPresetOptOut(),
+    ) {
+        preferences.saveAppRouting(mode, selectedPackages, autoExcludeRussianApps, russianPresetOptOut)
+        mutableState.update {
+            it.copy(
+                appRoutingMode = mode,
+                selectedPackages = selectedPackages.toSet(),
+                autoExcludeRussianApps = autoExcludeRussianApps,
+                russianPresetOptOut = russianPresetOptOut.toSet(),
+            )
+        }
     }
 
     fun saveDomainRules(rules: List<DomainRule>) {
@@ -53,6 +65,8 @@ internal class MikeVpnAppState(context: Context) {
         whitelistBypassEnabled = preferences.isWhitelistBypassEnabled(),
         appRoutingMode = preferences.appRoutingMode(),
         selectedPackages = preferences.selectedPackages(),
+        autoExcludeRussianApps = preferences.isAutoExcludeRussianApps(),
+        russianPresetOptOut = preferences.russianPresetOptOut(),
         domainRules = preferences.domainRules(),
         adAllowlist = preferences.adAllowlist(),
     )
@@ -64,6 +78,8 @@ internal data class UserSettingsState(
     val whitelistBypassEnabled: Boolean,
     val appRoutingMode: AppRoutingMode,
     val selectedPackages: Set<String>,
+    val autoExcludeRussianApps: Boolean,
+    val russianPresetOptOut: Set<String>,
     val domainRules: List<DomainRule>,
     val adAllowlist: Set<String>,
 )

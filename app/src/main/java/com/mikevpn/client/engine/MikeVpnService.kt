@@ -18,6 +18,7 @@ import androidx.core.app.ServiceCompat
 import com.mikevpn.client.MainActivity
 import com.mikevpn.client.R
 import com.mikevpn.client.VariantDiagnostics
+import com.mikevpn.client.loadInstalledLaunchablePackages
 import com.mikevpn.client.adblock.HaGeZiBlocklistRepository
 import com.mikevpn.client.autoconnect.FeedParser
 import com.mikevpn.client.autoconnect.FoundNode
@@ -176,6 +177,7 @@ class MikeVpnService : VpnService() {
         val current = VpnRuntimeState.state.value
         if (current.phase != VpnPhase.DISCONNECTED && current.phase != VpnPhase.ERROR) {
             VpnRuntimeState.publish(VpnUiState())
+            MikeVpnTileService.requestUpdate(applicationContext)
         }
         super.onDestroy()
     }
@@ -236,6 +238,7 @@ class MikeVpnService : VpnService() {
             if (gen != commandGeneration.get()) return@launch
             VariantDiagnostics.disconnected()
             VpnRuntimeState.publish(VpnUiState(message = message))
+            MikeVpnTileService.requestUpdate(applicationContext)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -418,6 +421,7 @@ class MikeVpnService : VpnService() {
                 step = "Подключимся автоматически при появлении сети",
             ),
         )
+        MikeVpnTileService.requestUpdate(applicationContext)
         updateNotification("Нет сети · ждём восстановления…", connected = false)
         while (isCurrent(gen)) {
             if (hasPhysicalNetwork()) {
@@ -436,6 +440,7 @@ class MikeVpnService : VpnService() {
         unregisterNetworkMonitor()
         VariantDiagnostics.failed(message)
         VpnRuntimeState.publish(VpnUiState(VpnPhase.ERROR, message = message))
+        MikeVpnTileService.requestUpdate(applicationContext)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -459,6 +464,7 @@ class MikeVpnService : VpnService() {
                 )
             },
         )
+        if (reset) MikeVpnTileService.requestUpdate(applicationContext)
         updateNotification(step, connected = false)
     }
 
@@ -481,6 +487,7 @@ class MikeVpnService : VpnService() {
                 activeServerId = serverId,
                 activeWhitelistBypass = whitelistBypass,
                 activeAdBlock = adBlockEnabled,
+                activeAppRoutingSignature = previous.activeAppRoutingSignature,
                 message = previous.message.takeIf { previous.phase == VpnPhase.CONNECTED },
                 blockedDomainCount = previous.blockedDomainCount,
                 blocklistStale = previous.blocklistStale,
@@ -490,6 +497,7 @@ class MikeVpnService : VpnService() {
                 latencyMs = latency,
             ),
         )
+        MikeVpnTileService.requestUpdate(applicationContext)
         updateNotification(connectedNotificationText(label, latency, whitelistBypass), connected = true)
     }
 
@@ -686,7 +694,7 @@ class MikeVpnService : VpnService() {
                 .addDnsServer("8.8.8.8")
                 .addDnsServer("2606:4700:4700::1111")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
-            applyAppRouting(builder)
+            val routingSignature = applyAppRouting(builder)
 
             createdInterface = builder.establish()
                 ?: throw IllegalStateException("Android did not establish the VPN interface")
@@ -719,6 +727,7 @@ class MikeVpnService : VpnService() {
             if (isCurrent(gen)) {
                 VpnRuntimeState.publish(
                     VpnRuntimeState.state.value.copy(
+                        activeAppRoutingSignature = routingSignature,
                         message = blocklist.error,
                         blockedDomainCount = blocklist.domains.size.takeIf { adBlockEnabled },
                         blocklistStale = if (adBlockEnabled) blocklist.isStale else null,
@@ -735,8 +744,17 @@ class MikeVpnService : VpnService() {
         }
     }
 
-    private fun applyAppRouting(builder: Builder) {
-        val policy = preferences.appRoutingPolicy()
+    private fun applyAppRouting(builder: Builder): Int {
+        val signature = preferences.appRoutingConfigSignature()
+        val installed = if (
+            preferences.appRoutingMode() == AppRoutingMode.ALL_EXCEPT_SELECTED &&
+            preferences.isAutoExcludeRussianApps()
+        ) {
+            loadInstalledLaunchablePackages(applicationContext)
+        } else {
+            emptySet()
+        }
+        val policy = preferences.effectiveAppRoutingPolicy(installed)
         when (policy.mode) {
             AppRoutingMode.ONLY_SELECTED -> {
                 val packages = policy.selectedPackageNames - packageName
@@ -764,6 +782,7 @@ class MikeVpnService : VpnService() {
                 }
             }
         }
+        return signature
     }
 
     private fun stopTunnel() {
