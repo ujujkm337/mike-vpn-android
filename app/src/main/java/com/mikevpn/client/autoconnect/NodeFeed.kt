@@ -2,6 +2,7 @@ package com.mikevpn.client.autoconnect
 
 import android.content.Context
 import com.google.gson.JsonParser
+import com.mikevpn.client.BuildConfig
 import com.mikevpn.client.data.CommunityFeedRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -17,9 +18,10 @@ import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
 /**
- * Loads the live community feed on every connect. The primary GitHub raw URL starts immediately;
- * CDN mirrors kick in either as soon as the primary fails or after a short grace period. The last
- * good copy on disk and a bundled snapshot serve as offline fallbacks.
+ * Loads the live community feed on connect with an in-memory short TTL cache, automatic CDN mirror
+ * failover, and strict anti-downgrade protection against stale mirror caches. In whitelist-bypass
+ * mode uses a tighter live-fetch deadline so blocked GitHub/CDN hosts fall back swiftly to the
+ * local/bundled snapshot rich in curated RU-whitelist relays.
  */
 internal class NodeFeed(context: Context) {
     private val appContext = context.applicationContext
@@ -37,11 +39,34 @@ internal class NodeFeed(context: Context) {
         val generatedAt: String? = null,
     )
 
-    suspend fun load(): Result = withContext(Dispatchers.IO) {
+    private data class MirrorAnswer(
+        val index: Int,
+        val body: String,
+        val parsed: List<Candidate>,
+        val generatedAt: String?,
+    )
+
+    suspend fun load(
+        forceRefresh: Boolean = false,
+        fastFallback: Boolean = false,
+    ): Result = withContext(Dispatchers.IO) {
+        if (!forceRefresh) {
+            val cached = memoryCache
+            if (cached != null &&
+                System.currentTimeMillis() - cached.first < MEMORY_CACHE_TTL_MS &&
+                cached.second.candidates.isNotEmpty()
+            ) {
+                return@withContext cached.second
+            }
+        }
+
         val localBest = listOfNotNull(cachedFeed(), bundledFeed())
             .maxWithOrNull(compareBy<Result> { it.generatedAt.orEmpty() })
-        val live = liveFeed()
-        when {
+        val liveBudget = if (fastFallback) WHITELIST_LIVE_TIMEOUT_MS else NORMAL_LIVE_TIMEOUT_MS
+        val live = withTimeoutOrNull(liveBudget) {
+            liveFeed(localBest?.generatedAt.orEmpty())
+        }
+        val chosen = when {
             live != null && localBest != null -> {
                 val liveTs = live.generatedAt.orEmpty()
                 val localTs = localBest.generatedAt.orEmpty()
@@ -51,41 +76,62 @@ internal class NodeFeed(context: Context) {
             localBest != null -> localBest
             else -> Result(emptyList(), Source.BUNDLED)
         }
+        if (chosen.candidates.isNotEmpty()) {
+            memoryCache = System.currentTimeMillis() to chosen
+        }
+        chosen
     }
 
-    private suspend fun liveFeed(): Result? = coroutineScope {
-        val answers = Channel<Pair<String, List<Candidate>>?>(MIRRORS.size)
-        val primaryFailed = CompletableDeferred<Unit>()
+    private suspend fun liveFeed(localTs: String): Result? = coroutineScope {
+        val answers = Channel<MirrorAnswer?>(MIRRORS.size)
+        val primaryDone = CompletableDeferred<Unit>()
         MIRRORS.forEachIndexed { index, url ->
             launch(Dispatchers.IO) {
-                // Primary raw.githubusercontent.com is always freshest; mirrors launch immediately
-                // if the primary fails, or after MIRROR_DELAY_MS if the primary is slow/throttled.
-                if (index > 0) withTimeoutOrNull(MIRROR_DELAY_MS) { primaryFailed.await() }
+                if (index > 0) withTimeoutOrNull(MIRROR_DELAY_MS) { primaryDone.await() }
                 val body = runCatching { download(url) }.getOrNull()
                 val parsed = body?.let { text -> runCatching { FeedParser.parse(text) }.getOrNull() }
                 if (body != null && !parsed.isNullOrEmpty()) {
-                    answers.send(body to parsed)
+                    val ts = extractGeneratedAt(body)
+                    if (index == 0) primaryDone.complete(Unit)
+                    answers.send(MirrorAnswer(index, body, parsed, ts))
                 } else {
-                    if (index == 0) primaryFailed.complete(Unit)
+                    if (index == 0) primaryDone.complete(Unit)
                     answers.send(null)
                 }
             }
         }
-        var result: Result? = null
-        for (index in MIRRORS.indices) {
-            val answer = answers.receive()
+
+        var best: MirrorAnswer? = null
+        var received = 0
+        while (received < MIRRORS.size) {
+            val answer = if (best != null && !primaryDone.isCompleted) {
+                // Got a mirror reply older than our local copy; give primary raw URL a short grace.
+                withTimeoutOrNull(PRIMARY_GRACE_MS) { answers.receive() } ?: break
+            } else {
+                answers.receive()
+            }
+            received++
             if (answer != null) {
-                val ts = extractGeneratedAt(answer.first)
-                result = Result(answer.second, Source.LIVE, ts)
-                val existingTs = cachedFeed()?.generatedAt.orEmpty()
-                if (existingTs.isEmpty() || ts.orEmpty() >= existingTs) {
-                    runCatching { writeCache(answer.first) }
+                val prev = best
+                if (prev == null || answer.generatedAt.orEmpty() > prev.generatedAt.orEmpty()) {
+                    best = answer
                 }
-                break
+                val isPrimary = answer.index == 0
+                val isNewerOrFresh = localTs.isEmpty() || answer.generatedAt.orEmpty() >= localTs
+                if (isPrimary || isNewerOrFresh || primaryDone.isCompleted) {
+                    break
+                }
             }
         }
         coroutineContext[kotlinx.coroutines.Job]?.children?.forEach { it.cancel() }
-        result
+
+        best?.let { winner ->
+            val existingTs = cachedFeed()?.generatedAt.orEmpty()
+            if (existingTs.isEmpty() || winner.generatedAt.orEmpty() >= existingTs) {
+                runCatching { writeCache(winner.body) }
+            }
+            Result(winner.parsed, Source.LIVE, winner.generatedAt)
+        }
     }
 
     private fun extractGeneratedAt(body: String): String? = runCatching {
@@ -93,17 +139,19 @@ internal class NodeFeed(context: Context) {
     }.getOrNull()
 
     private fun writeCache(body: String) {
-        val temporary = File(cacheFile.parentFile, "feed_cache.json.tmp")
-        temporary.writeText(body)
-        if (cacheFile.exists()) cacheFile.delete()
-        temporary.renameTo(cacheFile)
+        synchronized(cacheFileLock) {
+            val temporary = File(cacheFile.parentFile, "feed_cache.json.tmp")
+            temporary.writeText(body)
+            if (cacheFile.exists()) cacheFile.delete()
+            temporary.renameTo(cacheFile)
+        }
     }
 
-    private fun cachedFeed(): Result? {
+    private fun cachedFeed(): Result? = synchronized(cacheFileLock) {
         if (!cacheFile.isFile) return null
         val text = runCatching { cacheFile.readText() }.getOrNull() ?: return null
         val parsed = runCatching { FeedParser.parse(text) }.getOrNull()
-        return parsed?.takeIf { it.isNotEmpty() }?.let { Result(it, Source.CACHE, extractGeneratedAt(text)) }
+        parsed?.takeIf { it.isNotEmpty() }?.let { Result(it, Source.CACHE, extractGeneratedAt(text)) }
     }
 
     private fun bundledFeed(): Result? {
@@ -120,7 +168,7 @@ internal class NodeFeed(context: Context) {
         connection.readTimeout = READ_TIMEOUT_MS
         connection.instanceFollowRedirects = true
         connection.setRequestProperty("Accept", "application/json")
-        connection.setRequestProperty("User-Agent", "MikeVPN-Android/3.3")
+        connection.setRequestProperty("User-Agent", "MikeVPN-Android/${BuildConfig.VERSION_NAME}")
         try {
             check(connection.responseCode == HttpURLConnection.HTTP_OK) { "feed unavailable" }
             check(connection.url.protocol.equals("https", ignoreCase = true)) { "unsafe redirect" }
@@ -150,10 +198,19 @@ internal class NodeFeed(context: Context) {
             "https://gcore.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
             "https://fastly.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json",
         )
-        private const val MIRROR_DELAY_MS = 2_000L
+        private val cacheFileLock = Any()
+
+        @Volatile
+        private var memoryCache: Pair<Long, Result>? = null
+
+        private const val MEMORY_CACHE_TTL_MS = 2L * 60L * 1_000L
+        private const val MIRROR_DELAY_MS = 2_400L
+        private const val PRIMARY_GRACE_MS = 2_000L
+        private const val NORMAL_LIVE_TIMEOUT_MS = 8_000L
+        private const val WHITELIST_LIVE_TIMEOUT_MS = 4_000L
         private const val SEED_ASSET = "seed_nodes.json"
-        private const val CONNECT_TIMEOUT_MS = 8_000
-        private const val READ_TIMEOUT_MS = 14_000
-        private const val MAX_FEED_BYTES = 12 * 1024 * 1024
+        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val READ_TIMEOUT_MS = 9_000
+        private const val MAX_FEED_BYTES = 14 * 1024 * 1024
     }
 }

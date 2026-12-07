@@ -52,7 +52,7 @@ class CommunityFeedRepository {
         const val FEED_URL = "https://raw.githubusercontent.com/ujujkm337/mike-vpn-vless-index/main/vless_feed/public/nodes.json"
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 30_000
-        private const val MAX_FEED_BYTES = 8 * 1024 * 1024
-        private const val MAX_NODES = 1_000
+        private const val MAX_FEED_BYTES = 14 * 1024 * 1024
+        private const val MAX_NODES = 1_500
     }
 }

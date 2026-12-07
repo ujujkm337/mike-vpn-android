@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -25,7 +26,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,6 +50,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mikevpn.client.autoconnect.ServerScanState
 import com.mikevpn.client.autoconnect.VerifiedServerItem
+import com.mikevpn.client.autoconnect.VerifiedServerStore
+import kotlinx.coroutines.delay
 
 private enum class ServerFilter { ALL, FAST, RU_WL }
 
@@ -69,19 +74,31 @@ internal fun VerifiedServersDialog(
     servers: List<VerifiedServerItem>,
     scanState: ServerScanState,
     activeServerId: String?,
+    whitelistBypassEnabled: Boolean,
     onSelect: (VerifiedServerItem) -> Unit,
     onStartScan: (clearExisting: Boolean) -> Unit,
     onStopScan: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var filter by remember { mutableStateOf(ServerFilter.ALL) }
-    val fastCount = remember(servers) { servers.count { it.latencyMs <= 1_500L } }
-    val ruCount = remember(servers) { servers.count { it.isRuWhitelist } }
-    val visible = remember(servers, filter) {
+    var filter by remember(whitelistBypassEnabled) { mutableStateOf(ServerFilter.ALL) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    val pool = remember(servers, whitelistBypassEnabled) {
+        if (whitelistBypassEnabled) servers.filter { it.isRuWhitelist } else servers
+    }
+    val fastCount = remember(pool) { pool.count { it.latencyMs <= 1_500L } }
+    val ruCount = remember(pool) { pool.count { it.isRuWhitelist } }
+    val visible = remember(pool, filter) {
         when (filter) {
-            ServerFilter.ALL -> servers
-            ServerFilter.FAST -> servers.filter { it.latencyMs <= 1_500L }
-            ServerFilter.RU_WL -> servers.filter { it.isRuWhitelist }
+            ServerFilter.ALL -> pool
+            ServerFilter.FAST -> pool.filter { it.latencyMs <= 1_500L }
+            ServerFilter.RU_WL -> pool.filter { it.isRuWhitelist }
         }
     }
 
@@ -92,19 +109,20 @@ internal fun VerifiedServersDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xB8030612))
+                .background(Color(0xBC030612))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismiss,
                 )
-                .padding(horizontal = 14.dp, vertical = 28.dp),
+                .padding(horizontal = 14.dp, vertical = 24.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.84f)
+                    .widthIn(max = 520.dp)
+                    .fillMaxHeight(0.86f)
                     .clip(RoundedCornerShape(26.dp))
                     .background(Brush.verticalGradient(listOf(Color(0xFF0E1636), Color(0xFF080D22))))
                     .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(26.dp))
@@ -128,8 +146,12 @@ internal fun VerifiedServersDialog(
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "Только 100% рабочие по HTTPS на вашем телефоне",
-                            color = Color(0xFF98A4CB),
+                            text = if (whitelistBypassEnabled) {
+                                "Режим обхода белых списков · только RU / WL"
+                            } else {
+                                "Только 100% рабочие по HTTPS на вашем телефоне"
+                            },
+                            color = if (whitelistBypassEnabled) Color(0xFF7CF7D4) else Color(0xFF98A4CB),
                             fontSize = 12.sp,
                         )
                     }
@@ -162,7 +184,11 @@ internal fun VerifiedServersDialog(
                         )
                     } else {
                         SheetActionButton(
-                            label = if (servers.isEmpty()) "Найти рабочие серверы" else "Найти ещё быстрее",
+                            label = when {
+                                pool.isEmpty() && whitelistBypassEnabled -> "Найти RU / WL серверы"
+                                pool.isEmpty() -> "Найти рабочие серверы"
+                                else -> "Найти ещё быстрее"
+                            },
                             accent = Color(0xFF3DF2B0),
                             filled = true,
                             modifier = Modifier.weight(1f),
@@ -170,7 +196,7 @@ internal fun VerifiedServersDialog(
                         )
                         if (servers.isNotEmpty()) {
                             SheetActionButton(
-                                label = "Заново",
+                                label = "Обновить",
                                 accent = Color(0xFF8C9BFF),
                                 filled = false,
                                 onClick = { onStartScan(true) },
@@ -202,7 +228,7 @@ internal fun VerifiedServersDialog(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                } else if (!scanState.error.isNullOrBlank() && servers.isEmpty()) {
+                } else if (!scanState.error.isNullOrBlank() && pool.isEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Text(
                         text = scanState.error,
@@ -212,14 +238,14 @@ internal fun VerifiedServersDialog(
                     )
                 }
 
-                if (servers.isNotEmpty()) {
+                if (pool.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         FilterChipPill(
-                            label = "Все (${servers.size})",
+                            label = "Все (${pool.size})",
                             selected = filter == ServerFilter.ALL,
                             onClick = { filter = ServerFilter.ALL },
                         )
@@ -228,7 +254,7 @@ internal fun VerifiedServersDialog(
                             selected = filter == ServerFilter.FAST,
                             onClick = { filter = ServerFilter.FAST },
                         )
-                        if (ruCount > 0) {
+                        if (!whitelistBypassEnabled && ruCount > 0) {
                             FilterChipPill(
                                 label = "RU / WL ($ruCount)",
                                 selected = filter == ServerFilter.RU_WL,
@@ -258,7 +284,8 @@ internal fun VerifiedServersDialog(
                             Text(
                                 text = when {
                                     scanState.isScanning -> "Ищем быстрые серверы…"
-                                    servers.isNotEmpty() -> "В этом фильтре пока пусто"
+                                    pool.isNotEmpty() -> "В этом фильтре пока пусто"
+                                    whitelistBypassEnabled -> "RU / WL серверы ещё не найдены"
                                     else -> "Список пока пуст"
                                 },
                                 color = Color(0xFFEEF2FF),
@@ -271,8 +298,10 @@ internal fun VerifiedServersDialog(
                                 text = when {
                                     scanState.isScanning ->
                                         "Рабочие серверы появятся здесь сразу после проверки — самые быстрые сверху."
-                                    servers.isNotEmpty() ->
-                                        "Выберите вкладку «Все» или запустите поиск дополнительных серверов."
+                                    pool.isNotEmpty() ->
+                                        "Выберите вкладку «Все» или нажмите «Найти ещё быстрее»."
+                                    whitelistBypassEnabled ->
+                                        "Нажмите «Найти RU / WL серверы» — приложение проверит только узлы для обхода белых списков."
                                     else ->
                                         "Нажмите «Найти рабочие серверы» — приложение проверит ключи прямо с вашего телефона и отсортирует их по пингу."
                                 },
@@ -294,6 +323,7 @@ internal fun VerifiedServersDialog(
                         items(visible, key = { it.id }) { item ->
                             ServerRow(
                                 item = item,
+                                nowMs = nowMs,
                                 isActive = item.id == activeServerId,
                                 onClick = { onSelect(item) },
                             )
@@ -303,7 +333,7 @@ internal fun VerifiedServersDialog(
 
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Нажмите на любой сервер, чтобы сразу подключиться. Отсортировано от самого быстрого.",
+                    text = "Нажмите на любой сервер, чтобы сразу подключиться. Поиск работает даже при включённом VPN.",
                     color = Color(0xFF68749B),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center,
@@ -317,12 +347,14 @@ internal fun VerifiedServersDialog(
 @Composable
 private fun ServerRow(
     item: VerifiedServerItem,
+    nowMs: Long,
     isActive: Boolean,
     onClick: () -> Unit,
 ) {
     val pingTint = latencyColor(item.latencyMs)
     val borderColor = if (isActive) Color(0xFF3DF2B0).copy(alpha = 0.65f) else Color.White.copy(alpha = 0.09f)
     val bgColor = if (isActive) Color(0xFF3DF2B0).copy(alpha = 0.11f) else Color.White.copy(alpha = 0.04f)
+    val ageLabel = VerifiedServerStore.formatAgeRu(item.verifiedAtMillis, nowMs)
 
     Row(
         modifier = Modifier
@@ -374,12 +406,7 @@ private fun ServerRow(
             }
             Spacer(Modifier.height(2.dp))
             Text(
-                text = when {
-                    item.latencyMs <= 500L -> "быстрый"
-                    item.latencyMs <= 1_200L -> "хороший"
-                    item.latencyMs <= 2_500L -> "средний"
-                    else -> "медленный"
-                },
+                text = ageLabel,
                 color = Color(0xFF68749B),
                 fontSize = 10.sp,
             )

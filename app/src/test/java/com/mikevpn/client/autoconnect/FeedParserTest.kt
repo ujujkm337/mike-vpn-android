@@ -139,4 +139,21 @@ class FeedParserTest {
         // Unverified RU-SNI ranks ahead of general TLS so RU-only relays are tested promptly
         assertEquals(3, FeedParser.priorityBucket(parsed[2], "95.163.1.1"))
     }
+
+    @Test
+    fun `whitelistOnly mode restricts strictly to non-Cloudflare RU and whitelist relays`() {
+        val body = """{"schema_version":3,"nodes":[
+            {"tier":0,"verified":true,"ru_sni":true,"whitelist":true,"uri":"vless://$uuid1@51.250.1.1:443?security=reality&type=tcp&sni=yandex.ru&pbk=KEY#ru-ver"},
+            {"tier":0,"verified":false,"ru_sni":true,"whitelist":true,"uri":"vless://$uuid1@51.250.1.2:443?security=reality&type=tcp&sni=vk.ru&pbk=KEY#ru-unv"},
+            {"tier":0,"verified":true,"whitelist":true,"uri":"vless://$uuid1@104.16.1.1:443?security=tls&type=ws&sni=example.com#cf-fake-wl"},
+            {"tier":0,"verified":true,"uri":"vless://$uuid1@198.51.100.9:443?security=reality&type=tcp&sni=www.apple.com&pbk=KEY#eu-regular"}
+        ]}"""
+        val parsed = FeedParser.parse(body)
+        val wlOrder = FeedParser.order(parsed, emptyList(), emptySet(), Random(1), whitelistOnly = true)
+        assertEquals(listOf("51.250.1.1", "51.250.1.2"), wlOrder.map { it.profile.server })
+        assertEquals(0, FeedParser.priorityBucket(wlOrder[0], "51.250.1.1", whitelistOnly = true))
+        assertEquals(1, FeedParser.priorityBucket(wlOrder[1], "51.250.1.2", whitelistOnly = true))
+        // Post-DNS Cloudflare resolution disqualifies even a whitelist-tagged domain.
+        assertFalse(FeedParser.isWhitelistEligible(wlOrder[0], "172.67.10.20"))
+    }
 }

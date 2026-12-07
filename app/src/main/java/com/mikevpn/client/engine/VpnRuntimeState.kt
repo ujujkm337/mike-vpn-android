@@ -3,7 +3,7 @@ package com.mikevpn.client.engine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-internal enum class VpnPhase { DISCONNECTED, CONNECTING, CONNECTED, ERROR }
+internal enum class VpnPhase { DISCONNECTED, CONNECTING, CONNECTED, WAITING_NETWORK, ERROR }
 
 internal data class VpnUiState(
     val phase: VpnPhase = VpnPhase.DISCONNECTED,
@@ -15,7 +15,10 @@ internal data class VpnUiState(
     val blocklistStale: Boolean? = null,
     val blocklistUpdatedAtMillis: Long? = null,
     val blocklistFromCache: Boolean? = null,
-    /** Short human-readable step while connecting ("Ищем рабочий сервер"). */
+    /** Settings actually active in the running tunnel (lets UI detect pending toggle changes). */
+    val activeWhitelistBypass: Boolean? = null,
+    val activeAdBlock: Boolean? = null,
+    /** Short human-readable step while connecting ("Ищем быстрый сервер"). */
     val step: String? = null,
     val reachableServers: Int = 0,
     val probedServers: Int = 0,

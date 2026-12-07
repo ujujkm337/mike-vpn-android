@@ -51,7 +51,7 @@ object VlessUriParser {
         require(network in supportedNetworks) { "Unsupported VLESS transport: $network" }
         val security = query["security"]?.trim()?.lowercase().orEmpty().ifBlank { "none" }
         require(security in setOf("none", "tls", "reality")) { "Unsupported VLESS security: $security" }
-        val serverName = query["sni"]?.trim()?.takeIf(String::isNotEmpty)
+        val serverName = query["sni"]?.trim()?.filter { !it.isISOControl() }?.takeIf(String::isNotEmpty)
         val publicKey = query["pbk"]?.trim()?.takeIf(String::isNotEmpty)
         val shortId = query["sid"]?.trim()?.takeIf(String::isNotEmpty)
         val spiderX = query["spx"]?.trim()?.takeIf(String::isNotEmpty)
@@ -68,6 +68,9 @@ object VlessUriParser {
 
         val rawFp = query["fp"]?.trim()?.takeIf(String::isNotEmpty)
         val fingerprint = if (rawFp.equals("unsafe", ignoreCase = true)) "chrome" else rawFp
+        // Xray rejects VLESS flow (e.g. xtls-rprx-vision) on non-TCP transports or unencrypted links.
+        val rawFlow = query["flow"]?.trim()?.takeIf(String::isNotEmpty)
+        val flow = if (network == "tcp" && (security == "tls" || security == "reality")) rawFlow else null
 
         return VlessProfile(
             name = name,
@@ -80,7 +83,7 @@ object VlessUriParser {
             fingerprint = fingerprint,
             publicKey = publicKey,
             shortId = shortId,
-            flow = query["flow"]?.trim()?.takeIf(String::isNotEmpty),
+            flow = flow,
             path = query["path"]?.takeIf(String::isNotEmpty),
             hostHeader = hostHeader,
             serviceName = query["servicename"]?.trim()?.takeIf(String::isNotEmpty),

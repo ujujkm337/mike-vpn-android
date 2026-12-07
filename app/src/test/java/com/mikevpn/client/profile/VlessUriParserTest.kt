@@ -61,4 +61,20 @@ class VlessUriParserTest {
         assertEquals(null, profile.hostHeader)
         assertEquals("""{"mode":"auto"}""", profile.xhttpExtraJson)
     }
+
+    @Test
+    fun `strips ISO control chars in sni and invalid flow on plaintext or non-TCP`() {
+        val rawTcp = VlessUriParser.parse(
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443" +
+                "?security=reality&type=raw&sni=max.ru%0D%0A&pbk=KEY&flow=xtls-rprx-vision#raw",
+        )
+        assertEquals("tcp", rawTcp.network)
+        assertEquals("max.ru", rawTcp.serverName)
+        assertEquals("xtls-rprx-vision", rawTcp.flow)
+
+        val plaintext = VlessUriParser.parse(
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:80?security=none&type=tcp&flow=xtls-rprx-vision#none",
+        )
+        assertEquals(null, plaintext.flow)
+    }
 }

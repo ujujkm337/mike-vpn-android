@@ -153,4 +153,44 @@ class XrayConfigBuilderTest {
         assertEquals("/xyz", stream.getAsJsonObject("realitySettings").get("spiderX").asString)
         assertEquals(1000000, stream.getAsJsonObject("xhttpSettings").getAsJsonObject("extra").get("scMaxEachPostBytes").asInt)
     }
+
+    @Test
+    fun `live tunnel sets mobile-safe MTU, IPv4 DNS strategy, keepalive and LAN direct bypass`() {
+        val json = JsonParser.parseString(XrayConfigBuilder.build(profile)).asJsonObject
+        val tunSettings = json.getAsJsonArray("inbounds")[0].asJsonObject.getAsJsonObject("settings")
+        assertEquals(1_280, tunSettings.get("MTU").asInt)
+
+        val dns = json.getAsJsonObject("dns")
+        assertEquals("UseIPv4", dns.get("queryStrategy").asString)
+        val servers = dns.getAsJsonArray("servers").map { it.asString }
+        assertTrue(servers.containsAll(listOf("1.1.1.1", "8.8.8.8", "9.9.9.9")))
+
+        val sockopt = json.getAsJsonArray("outbounds")[0].asJsonObject
+            .getAsJsonObject("streamSettings").getAsJsonObject("sockopt")
+        assertEquals(30, sockopt.get("tcpKeepAliveInterval").asInt)
+        assertEquals(60, sockopt.get("tcpKeepAliveIdle").asInt)
+
+        val probeStream = JsonParser.parseString(XrayConfigBuilder.buildProbeConfig(profile)).asJsonObject
+            .getAsJsonArray("outbounds")[0].asJsonObject.getAsJsonObject("streamSettings")
+        assertFalse(probeStream.has("sockopt"))
+
+        val rules = json.getAsJsonObject("routing").getAsJsonArray("rules").map { it.asJsonObject }
+        assertTrue(rules.any { r ->
+            r.get("outboundTag").asString == "direct" &&
+                r.get("ip")?.asJsonArray?.any { it.asString == "192.168.0.0/16" } == true
+        })
+    }
+
+    @Test
+    fun `drops invalid VLESS flow on non-TCP transports`() {
+        val wsWithFlow = VlessUriParser.parse(
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443?security=tls&type=ws&sni=example.com&flow=xtls-rprx-vision#ws",
+        )
+        assertEquals(null, wsWithFlow.flow)
+        val user = JsonParser.parseString(XrayConfigBuilder.buildProbeConfig(wsWithFlow)).asJsonObject
+            .getAsJsonArray("outbounds")[0].asJsonObject
+            .getAsJsonObject("settings").getAsJsonArray("vnext")[0].asJsonObject
+            .getAsJsonArray("users")[0].asJsonObject
+        assertFalse(user.has("flow"))
+    }
 }

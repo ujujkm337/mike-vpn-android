@@ -5,7 +5,6 @@ import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.mikevpn.client.policy.AppRoutingMode
 import com.mikevpn.client.policy.AppRoutingPolicy
-import com.mikevpn.client.policy.DomainAction
 import com.mikevpn.client.policy.DomainPolicy
 import com.mikevpn.client.policy.DomainRule
 
@@ -18,6 +17,13 @@ class MikeVpnPreferences(context: Context) {
 
     fun setAdBlockEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AD_BLOCK, enabled).apply()
+    }
+
+    /** When enabled, auto-connect & server scan restrict strictly to RU/whitelist-capable relays. */
+    fun isWhitelistBypassEnabled(): Boolean = prefs.getBoolean(KEY_WHITELIST_BYPASS, false)
+
+    fun setWhitelistBypassEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WHITELIST_BYPASS, enabled).apply()
     }
 
     fun appRoutingMode(): AppRoutingMode = runCatching {
@@ -65,6 +71,7 @@ class MikeVpnPreferences(context: Context) {
 
     companion object {
         private const val KEY_AD_BLOCK = "ad_block_enabled"
+        private const val KEY_WHITELIST_BYPASS = "whitelist_bypass_enabled"
         private const val KEY_APP_MODE = "app_routing_mode"
         private const val KEY_SELECTED_PACKAGES = "selected_packages"
         private const val KEY_AD_ALLOWLIST = "ad_allowlist"

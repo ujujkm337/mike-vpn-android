@@ -422,6 +422,7 @@ private fun DiagnosticRow(label: String, value: String) {
 private fun phaseText(phase: VpnPhase): String = when (phase) {
     VpnPhase.CONNECTED -> "Туннель активен"
     VpnPhase.CONNECTING -> "Запуск туннеля"
+    VpnPhase.WAITING_NETWORK -> "Ожидание сети"
     VpnPhase.DISCONNECTED -> "Отключено"
     VpnPhase.ERROR -> "Ошибка подключения"
 }
@@ -429,13 +430,14 @@ private fun phaseText(phase: VpnPhase): String = when (phase) {
 private fun phaseCode(phase: VpnPhase): String = when (phase) {
     VpnPhase.CONNECTED -> "CONNECTED"
     VpnPhase.CONNECTING -> "CONNECTING"
+    VpnPhase.WAITING_NETWORK -> "WAITING_NET"
     VpnPhase.DISCONNECTED -> "IDLE"
     VpnPhase.ERROR -> "ERROR"
 }
 
 private fun phaseColor(phase: VpnPhase): Color = when (phase) {
     VpnPhase.CONNECTED -> Color(0xFF75E0BB)
-    VpnPhase.CONNECTING -> Color(0xFFFFD479)
+    VpnPhase.CONNECTING, VpnPhase.WAITING_NETWORK -> Color(0xFFFFD479)
     VpnPhase.DISCONNECTED -> Color(0xFF91B6FF)
     VpnPhase.ERROR -> Color(0xFFFF8A84)
 }

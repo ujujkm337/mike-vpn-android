@@ -6,6 +6,10 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -34,6 +38,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -43,19 +48,33 @@ import kotlinx.coroutines.withTimeoutOrNull
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Mike VPN's own Android VpnService.
  *
- * Normal (consumer) use is a single "connect" command: the service finds a working server on this
- * phone, brings the tunnel up, verifies traffic through the running tunnel and keeps watching it.
- * If the tunnel stops carrying traffic it silently looks for another working server.
+ * Consumer flow: single "connect" command picks the fastest locally verified VLESS server
+ * (respecting optional strict Russian whitelist bypass mode), brings up the TUN interface,
+ * confirms live traffic against an independent HTTPS endpoint, reacts promptly to Wi-Fi <-> LTE
+ * transitions, pauses cleanly in WAITING_NETWORK when offline, and auto-recovers if a server dies.
  */
 class MikeVpnService : VpnService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tunnelLock = Mutex()
+    private val commandLock = Any()
+    private val commandGeneration = AtomicLong(0L)
     private var connectJob: Job? = null
     private var watchdogJob: Job? = null
+
+    private val underlyingNetworks = ConcurrentHashMap.newKeySet<Long>()
+    private val networkEvents = Channel<Unit>(Channel.CONFLATED)
+
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var lastPrimaryNetHandle: Long = -1L
 
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -70,11 +89,27 @@ class MikeVpnService : VpnService() {
         when (intent?.action) {
             ACTION_AUTO_CONNECT -> {
                 VerifiedServerScanner.stop()
-                ensureForeground("Ищем быстрый сервер…")
-                replaceConnectJob { runAutoConnect(emptySet()) }
+                val wl = preferences.isWhitelistBypassEnabled()
+                ensureForeground(if (wl) "Ищем RU/whitelist сервер…" else "Ищем быстрый сервер…")
+                replaceConnectJob { gen -> runAutoConnect(gen, emptySet(), whitelistOnly = wl) }
+            }
+            ACTION_RECONNECT -> {
+                VerifiedServerScanner.stop()
+                val wl = preferences.isWhitelistBypassEnabled()
+                val currentId = VpnRuntimeState.state.value.activeServerId
+                val currentItem = currentId?.let(VerifiedServerStore::getItem)
+                val currentNode = currentId?.let(VerifiedServerStore::getNode)
+                ensureForeground("Применяем настройки…")
+                // Keep the exact same server when only AdBlock changed and it fits the active mode.
+                if (currentNode != null && (!wl || currentItem?.isRuWhitelist == true)) {
+                    replaceConnectJob { gen -> runConnectVerified(gen, currentNode, whitelistOnly = wl) }
+                } else {
+                    replaceConnectJob { gen -> runAutoConnect(gen, emptySet(), whitelistOnly = wl) }
+                }
             }
             ACTION_SWITCH_SERVER -> {
                 VerifiedServerScanner.stop()
+                val wl = preferences.isWhitelistBypassEnabled()
                 ensureForeground("Переключаем на другой сервер…")
                 val currentId = VpnRuntimeState.state.value.activeServerId
                 val excluded = buildSet {
@@ -83,18 +118,21 @@ class MikeVpnService : VpnService() {
                         VerifiedServerStore.getNode(currentId)?.let { add(FeedParser.identity(it.profile)) }
                     }
                 }
-                replaceConnectJob { runAutoConnect(excluded, allowAnyFresh = true) }
+                replaceConnectJob { gen ->
+                    runAutoConnect(gen, excluded, allowAnyFresh = true, whitelistOnly = wl)
+                }
             }
             ACTION_CONNECT_VERIFIED -> {
                 VerifiedServerScanner.stop()
+                val wl = preferences.isWhitelistBypassEnabled()
                 val serverId = intent.getStringExtra(EXTRA_SERVER_ID)
                 val node = serverId?.let(VerifiedServerStore::getNode)
                 if (node == null) {
                     ensureForeground("Ищем быстрый сервер…")
-                    replaceConnectJob { runAutoConnect(emptySet()) }
+                    replaceConnectJob { gen -> runAutoConnect(gen, emptySet(), whitelistOnly = wl) }
                 } else {
                     ensureForeground("Подключаемся к выбранному серверу…")
-                    replaceConnectJob { runConnectVerified(node) }
+                    replaceConnectJob { gen -> runConnectVerified(gen, node, whitelistOnly = wl) }
                 }
             }
             ACTION_CONNECT, ACTION_RESTART -> {
@@ -102,17 +140,17 @@ class MikeVpnService : VpnService() {
                 ensureForeground("Подключаемся…")
                 val uri = intent.getStringExtra(EXTRA_PROFILE_URI) ?: profileVault.selectedUri()
                 if (uri.isNullOrBlank()) {
-                    VpnRuntimeState.publish(VpnUiState(VpnPhase.ERROR, message = "Сначала выберите VLESS-профиль"))
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(startId)
+                    val gen = commandGeneration.incrementAndGet()
+                    failConnect(gen, "Сначала выберите VLESS-профиль")
                     return START_NOT_STICKY
                 }
-                replaceConnectJob { runManualConnect(uri) }
+                replaceConnectJob { gen -> runManualConnect(gen, uri) }
             }
             ACTION_DISCONNECT -> disconnect()
             else -> {
-                // Always-on/system restart is intentionally not enabled.
-                stopSelf(startId)
+                if (VpnRuntimeState.state.value.phase == VpnPhase.DISCONNECTED) {
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
         }
@@ -125,42 +163,77 @@ class MikeVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        watchdogJob?.cancel()
-        connectJob?.cancel()
+        commandGeneration.incrementAndGet()
+        unregisterNetworkMonitor()
+        synchronized(commandLock) {
+            watchdogJob?.cancel()
+            watchdogJob = null
+            connectJob?.cancel()
+            connectJob = null
+        }
         stopTunnel()
         scope.cancel()
         val current = VpnRuntimeState.state.value
-        if (current.phase == VpnPhase.CONNECTED || current.phase == VpnPhase.CONNECTING) {
+        if (current.phase != VpnPhase.DISCONNECTED && current.phase != VpnPhase.ERROR) {
             VpnRuntimeState.publish(VpnUiState())
         }
         super.onDestroy()
     }
 
-    // region commands
+    // region serialized lifecycle commands
 
-    /** Cancels whatever is running and starts [block] after it has fully stopped. */
-    private fun replaceConnectJob(block: suspend () -> Unit) {
-        val previous = connectJob
-        val watchdog = watchdogJob
-        watchdogJob = null
-        watchdog?.cancel()
-        connectJob = scope.launch {
-            previous?.cancelAndJoin()
-            block()
+    /** Atomically cancels any prior connect/watchdog job and starts [block] under a fresh generation. */
+    private fun replaceConnectJob(block: suspend (generation: Long) -> Unit) {
+        val gen: Long
+        val previousConnect: Job?
+        val previousWatchdog: Job?
+        synchronized(commandLock) {
+            gen = commandGeneration.incrementAndGet()
+            previousConnect = connectJob
+            previousWatchdog = watchdogJob
+            watchdogJob = null
+            previousWatchdog?.cancel()
+            connectJob = scope.launch {
+                previousConnect?.cancelAndJoin()
+                if (gen != commandGeneration.get()) return@launch
+                block(gen)
+            }
+        }
+    }
+
+    /** Replaces the active tunnel from the watchdog only if no newer user command superseded it. */
+    private fun replaceFromWatchdog(expectedGen: Long, block: suspend (generation: Long) -> Unit) {
+        synchronized(commandLock) {
+            if (expectedGen != commandGeneration.get()) return
+            val newGen = commandGeneration.incrementAndGet()
+            watchdogJob = null
+            connectJob = scope.launch {
+                if (newGen != commandGeneration.get()) return@launch
+                block(newGen)
+            }
         }
     }
 
     private fun disconnect(message: String? = null) {
-        val previous = connectJob
-        connectJob = null
-        val watchdog = watchdogJob
-        watchdogJob = null
-        watchdog?.cancel()
-        previous?.cancel()
+        val gen: Long
+        val previousConnect: Job?
+        val previousWatchdog: Job?
+        synchronized(commandLock) {
+            gen = commandGeneration.incrementAndGet()
+            previousConnect = connectJob
+            connectJob = null
+            previousWatchdog = watchdogJob
+            watchdogJob = null
+            previousWatchdog?.cancel()
+            previousConnect?.cancel()
+        }
+        unregisterNetworkMonitor()
         scope.launch {
-            previous?.join()
-            watchdog?.join()
+            previousConnect?.join()
+            previousWatchdog?.join()
+            if (gen != commandGeneration.get()) return@launch
             stopTunnel()
+            if (gen != commandGeneration.get()) return@launch
             VariantDiagnostics.disconnected()
             VpnRuntimeState.publish(VpnUiState(message = message))
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -168,24 +241,50 @@ class MikeVpnService : VpnService() {
         }
     }
 
+    private fun isCurrent(gen: Long): Boolean = gen == commandGeneration.get()
+
     // endregion
 
     // region connect flows
 
-    private suspend fun runAutoConnect(initiallyExcluded: Set<String>, allowAnyFresh: Boolean = false) {
+    private suspend fun runAutoConnect(
+        gen: Long,
+        initiallyExcluded: Set<String>,
+        allowAnyFresh: Boolean = false,
+        whitelistOnly: Boolean = false,
+    ) {
+        if (!hasPhysicalNetwork()) {
+            failConnect(gen, "Нет подключения к интернету. Включите Wi-Fi или мобильную сеть и попробуйте снова.")
+            return
+        }
         val excluded = initiallyExcluded.toMutableSet()
         val finder = NodeFinder(applicationContext)
         VariantDiagnostics.connecting()
-        publishStep("Подготовка", reset = true)
+        publishStep(
+            gen,
+            if (whitelistOnly) "Подготовка (обход белых списков)" else "Подготовка",
+            reset = true,
+            whitelistOnly = whitelistOnly,
+        )
         var lastMessage: String? = null
         try {
             repeat(MAX_CONNECT_ATTEMPTS) {
+                if (!isCurrent(gen)) return
                 val maxCachedMs = if (allowAnyFresh) Long.MAX_VALUE else INSTANT_RECONNECT_MAX_MS
-                val cached = VerifiedServerStore.fastestFresh(excluded, maxLatencyMs = maxCachedMs)
-                val found = cached ?: finder.find(excluded) { progress ->
+                val cached = VerifiedServerStore.fastestFresh(
+                    excludedIdentities = excluded,
+                    maxLatencyMs = maxCachedMs,
+                    requireWhitelist = whitelistOnly,
+                )
+                val found = cached ?: finder.find(
+                    excluded = excluded,
+                    whitelistOnly = whitelistOnly,
+                ) { progress ->
+                    if (!isCurrent(gen)) return@find
                     VpnRuntimeState.publish(
                         VpnUiState(
                             phase = VpnPhase.CONNECTING,
+                            activeWhitelistBypass = whitelistOnly,
                             step = progress.message,
                             reachableServers = progress.reachable,
                             probedServers = progress.probed,
@@ -193,106 +292,185 @@ class MikeVpnService : VpnService() {
                             foundServers = progress.foundCount,
                         ),
                     )
-                    updateNotification(progress.message)
+                    updateNotification(progress.message, connected = false)
                 }
+                if (!isCurrent(gen)) return
                 val profile = found.profile
                 val serverId = VerifiedServerStore.idFor(profile)
-                if (cached != null) {
-                    publishStep("Подключаем быстрый проверенный сервер")
-                } else {
-                    publishStep("Устанавливаем защищённое соединение")
-                }
+                publishStep(
+                    gen,
+                    if (cached != null) "Подключаем быстрый проверенный сервер" else "Устанавливаем защищённое соединение",
+                    whitelistOnly = whitelistOnly,
+                )
                 try {
-                    startTunnel(profile, resolvedAddress = found.resolvedIp)
+                    val adBlockApplied = startTunnel(gen, profile, resolvedAddress = found.resolvedIp)
+                    if (!isCurrent(gen)) return
                     delay(TUNNEL_SETTLE_DELAY_MS)
-                    publishStep("Проверяем соединение")
+                    publishStep(gen, "Проверяем соединение", whitelistOnly = whitelistOnly)
                     val latency = verifyRunningTunnel(attempts = 3, preferredUrl = found.matchedUrl)
                         ?: throw IllegalStateException("Tunnel did not carry traffic")
+                    if (!isCurrent(gen)) return
                     profileVault.rememberGoodUri(profile.originalUri)
-                    VerifiedServerStore.upsert(found.copy(latencyMs = latency))
-                    publishConnected(profile, latency, serverId)
-                    startWatchdog(profile, serverId, found.matchedUrl)
+                    VerifiedServerStore.upsert(found.copy(latencyMs = latency), isRuWhitelist = whitelistOnly)
+                    publishConnected(gen, profile, latency, serverId, whitelistOnly, adBlockApplied)
+                    registerNetworkMonitor()
+                    startWatchdog(gen, profile, serverId, whitelistOnly, found.matchedUrl)
                     return
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (exception: Exception) {
+                    if (!isCurrent(gen)) return
                     VariantDiagnostics.searchInfo("Туннель не прошёл живую проверку, пробуем следующий узел")
                     excluded += FeedParser.identity(profile)
                     excluded += serverId
-                    VerifiedServerStore.remove(serverId)
+                    VerifiedServerStore.markFailed(profile)
                     profileVault.forgetGoodUri(profile.originalUri)
                     stopTunnel()
+                    if (!hasPhysicalNetwork()) {
+                        enterWaitingForNetwork(gen, whitelistOnly)
+                        return
+                    }
                     lastMessage = safeError(exception)
                 }
             }
-            failConnect(lastMessage ?: "Не удалось установить соединение. Попробуйте ещё раз.")
+            failConnect(gen, lastMessage ?: "Не удалось установить соединение. Попробуйте ещё раз.")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: NoServerFoundException) {
-            failConnect(exception.message ?: "Не найден рабочий сервер")
+            if (!hasPhysicalNetwork()) {
+                failConnect(gen, "Потеряно подключение к интернету. Проверьте Wi-Fi или мобильную сеть.")
+            } else {
+                failConnect(gen, exception.message ?: "Не найден рабочий сервер")
+            }
         } catch (exception: Exception) {
-            failConnect(safeError(exception))
+            failConnect(gen, safeError(exception))
         }
     }
 
-    private suspend fun runConnectVerified(node: FoundNode) {
+    private suspend fun runConnectVerified(gen: Long, node: FoundNode, whitelistOnly: Boolean) {
+        if (!hasPhysicalNetwork()) {
+            failConnect(gen, "Нет подключения к интернету. Включите Wi-Fi или мобильную сеть.")
+            return
+        }
         val profile = node.profile
         val serverId = VerifiedServerStore.idFor(profile)
+        val effectiveWl = whitelistOnly || (VerifiedServerStore.getItem(serverId)?.isRuWhitelist == true)
         VariantDiagnostics.connecting()
-        publishStep("Подключаемся к ${displayName(profile, serverId)}", reset = true)
+        publishStep(gen, "Подключаемся к ${displayName(profile, serverId)}", reset = true, whitelistOnly = whitelistOnly)
         try {
-            startTunnel(profile, resolvedAddress = node.resolvedIp)
+            val adBlockApplied = startTunnel(gen, profile, resolvedAddress = node.resolvedIp)
+            if (!isCurrent(gen)) return
             delay(TUNNEL_SETTLE_DELAY_MS)
-            publishStep("Проверяем соединение")
+            publishStep(gen, "Проверяем соединение", whitelistOnly = whitelistOnly)
             val latency = verifyRunningTunnel(attempts = 2, preferredUrl = node.matchedUrl)
                 ?: throw IllegalStateException("Selected server did not carry traffic")
+            if (!isCurrent(gen)) return
             profileVault.rememberGoodUri(profile.originalUri)
-            VerifiedServerStore.upsert(node.copy(latencyMs = latency))
-            publishConnected(profile, latency, serverId)
-            startWatchdog(profile, serverId, node.matchedUrl)
+            VerifiedServerStore.upsert(node.copy(latencyMs = latency), isRuWhitelist = effectiveWl)
+            publishConnected(gen, profile, latency, serverId, whitelistOnly, adBlockApplied)
+            registerNetworkMonitor()
+            startWatchdog(gen, profile, serverId, whitelistOnly, node.matchedUrl)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
+            if (!isCurrent(gen)) return
             VariantDiagnostics.searchInfo("Выбранный сервер перестал отвечать, удаляем из списка")
-            VerifiedServerStore.remove(serverId)
+            VerifiedServerStore.markFailed(profile)
             profileVault.forgetGoodUri(profile.originalUri)
             stopTunnel()
-            failConnect("Выбранный сервер перестал отвечать и убран из списка. Выберите другой или нажмите «Подключиться».")
+            failConnect(gen, "Выбранный сервер перестал отвечать и убран из списка. Выберите другой или нажмите «Подключиться».")
         }
     }
 
-    private suspend fun runManualConnect(uri: String) {
+    private suspend fun runManualConnect(gen: Long, uri: String) {
         VariantDiagnostics.connecting()
-        publishStep("Подготовка защищённого туннеля", reset = true)
+        publishStep(gen, "Подготовка защищённого туннеля", reset = true)
         try {
             val profile = VlessUriParser.parse(uri)
-            startTunnel(profile)
-            publishConnected(profile, latency = null, serverId = VerifiedServerStore.idFor(profile))
+            val adBlockApplied = startTunnel(gen, profile)
+            if (!isCurrent(gen)) return
+            publishConnected(
+                gen,
+                profile,
+                latency = null,
+                serverId = VerifiedServerStore.idFor(profile),
+                whitelistBypass = preferences.isWhitelistBypassEnabled(),
+                adBlockEnabled = adBlockApplied,
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
             stopTunnel()
-            failConnect(safeError(exception))
+            failConnect(gen, safeError(exception))
         }
     }
 
-    private fun failConnect(message: String) {
+    /** Waits calmly while the device is offline (metro, airplane mode), then reconnects automatically. */
+    private suspend fun enterWaitingForNetwork(gen: Long, whitelistOnly: Boolean) {
+        if (!isCurrent(gen)) return
+        stopTunnel()
+        registerNetworkMonitor()
+        VariantDiagnostics.searchInfo("Сеть недоступна — ожидаем восстановления интернета")
+        VpnRuntimeState.publish(
+            VpnUiState(
+                phase = VpnPhase.WAITING_NETWORK,
+                activeWhitelistBypass = whitelistOnly,
+                step = "Подключимся автоматически при появлении сети",
+            ),
+        )
+        updateNotification("Нет сети · ждём восстановления…", connected = false)
+        while (isCurrent(gen)) {
+            if (hasPhysicalNetwork()) {
+                delay(NETWORK_SETTLE_DELAY_MS)
+                if (isCurrent(gen) && hasPhysicalNetwork()) {
+                    runAutoConnect(gen, emptySet(), allowAnyFresh = true, whitelistOnly = preferences.isWhitelistBypassEnabled())
+                    return
+                }
+            }
+            withTimeoutOrNull(OFFLINE_POLL_MS) { networkEvents.receive() }
+        }
+    }
+
+    private fun failConnect(gen: Long, message: String) {
+        if (!isCurrent(gen)) return
+        unregisterNetworkMonitor()
         VariantDiagnostics.failed(message)
         VpnRuntimeState.publish(VpnUiState(VpnPhase.ERROR, message = message))
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun publishStep(step: String, reset: Boolean = false) {
+    private fun publishStep(
+        gen: Long,
+        step: String,
+        reset: Boolean = false,
+        whitelistOnly: Boolean? = null,
+    ) {
+        if (!isCurrent(gen)) return
         val current = VpnRuntimeState.state.value
         VpnRuntimeState.publish(
-            if (reset) VpnUiState(VpnPhase.CONNECTING, step = step)
-            else current.copy(phase = VpnPhase.CONNECTING, step = step),
+            if (reset) {
+                VpnUiState(VpnPhase.CONNECTING, activeWhitelistBypass = whitelistOnly, step = step)
+            } else {
+                current.copy(
+                    phase = VpnPhase.CONNECTING,
+                    activeWhitelistBypass = whitelistOnly ?: current.activeWhitelistBypass,
+                    step = step,
+                )
+            },
         )
-        updateNotification(step)
+        updateNotification(step, connected = false)
     }
 
-    private fun publishConnected(profile: VlessProfile, latency: Long?, serverId: String) {
+    private fun publishConnected(
+        gen: Long,
+        profile: VlessProfile,
+        latency: Long?,
+        serverId: String,
+        whitelistBypass: Boolean,
+        adBlockEnabled: Boolean,
+    ) {
+        if (!isCurrent(gen)) return
         val previous = VpnRuntimeState.state.value
         val label = displayName(profile, serverId)
         VariantDiagnostics.connected()
@@ -301,6 +479,8 @@ class MikeVpnService : VpnService() {
                 phase = VpnPhase.CONNECTED,
                 profileName = label,
                 activeServerId = serverId,
+                activeWhitelistBypass = whitelistBypass,
+                activeAdBlock = adBlockEnabled,
                 message = previous.message.takeIf { previous.phase == VpnPhase.CONNECTED },
                 blockedDomainCount = previous.blockedDomainCount,
                 blocklistStale = previous.blocklistStale,
@@ -310,42 +490,136 @@ class MikeVpnService : VpnService() {
                 latencyMs = latency,
             ),
         )
-        updateNotification("Подключено · $label")
+        updateNotification(connectedNotificationText(label, latency, whitelistBypass), connected = true)
+    }
+
+    private fun connectedNotificationText(label: String, latency: Long?, whitelistBypass: Boolean): String {
+        val mode = if (whitelistBypass) " (обход БС)" else ""
+        val ping = latency?.let { " · $it мс" }.orEmpty()
+        return "$label$ping$mode"
     }
 
     // endregion
 
-    // region watchdog
+    // region network monitoring & watchdog
 
-    /** Re-checks traffic through the live tunnel and swaps to another server if it stops working. */
-    private fun startWatchdog(profile: VlessProfile, serverId: String, preferredUrl: String? = null) {
-        watchdogJob?.cancel()
-        watchdogJob = scope.launch {
-            var failures = 0
-            delay(WATCHDOG_FIRST_DELAY_MS)
-            while (isActive) {
-                val latency = verifyRunningTunnel(attempts = 1, preferredUrl = preferredUrl)
-                if (latency != null) {
-                    failures = 0
-                    VerifiedServerStore.updateLatency(serverId, latency)
-                    val current = VpnRuntimeState.state.value
-                    if (current.phase == VpnPhase.CONNECTED) VpnRuntimeState.publish(current.copy(latencyMs = latency))
-                    delay(WATCHDOG_INTERVAL_MS)
-                } else {
-                    failures++
-                    if (failures >= WATCHDOG_MAX_FAILURES) {
-                        VerifiedServerStore.remove(serverId)
-                        profileVault.forgetGoodUri(profile.originalUri)
-                        val failed = setOf(FeedParser.identity(profile), serverId)
-                        // Detach from this job before replacing it; the new flow owns the tunnel now.
-                        watchdogJob = null
-                        connectJob = scope.launch {
-                            publishStep("Сервер перестал отвечать. Подбираем другой", reset = true)
-                            runAutoConnect(failed, allowAnyFresh = true)
-                        }
+    private fun hasPhysicalNetwork(): Boolean {
+        val cm = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return true
+        val active = cm.activeNetwork
+        if (active != null) {
+            val caps = cm.getNetworkCapabilities(active)
+            if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return true
+            }
+        }
+        return underlyingNetworks.isNotEmpty()
+    }
+
+    private fun registerNetworkMonitor() {
+        if (networkCallback != null) return
+        val cm = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val handle = network.networkHandle
+                underlyingNetworks.add(handle)
+                val previous = lastPrimaryNetHandle
+                lastPrimaryNetHandle = handle
+                if (previous != -1L && previous != handle) {
+                    VariantDiagnostics.searchInfo("Сеть изменилась (Wi-Fi / мобильная), проверяем туннель")
+                    networkEvents.trySend(Unit)
+                } else if (VpnRuntimeState.state.value.phase == VpnPhase.WAITING_NETWORK) {
+                    networkEvents.trySend(Unit)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                underlyingNetworks.remove(network.networkHandle)
+                if (underlyingNetworks.isEmpty()) {
+                    networkEvents.trySend(Unit)
+                }
+            }
+        }
+        if (runCatching { cm.registerNetworkCallback(request, cb) }.isSuccess) {
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        lastPrimaryNetHandle = -1L
+        underlyingNetworks.clear()
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+    }
+
+    /**
+     * Re-checks traffic through the live tunnel periodically AND immediately on Wi-Fi <-> cellular
+     * transitions. Pauses cleanly if the phone loses internet completely and resumes automatically.
+     */
+    private fun startWatchdog(
+        gen: Long,
+        profile: VlessProfile,
+        serverId: String,
+        whitelistOnly: Boolean,
+        preferredUrl: String? = null,
+    ) {
+        synchronized(commandLock) {
+            if (!isCurrent(gen)) return
+            watchdogJob?.cancel()
+            watchdogJob = scope.launch {
+                var failures = 0
+                // Drain any stale network transition signal before starting the loop.
+                while (networkEvents.tryReceive().isSuccess) Unit
+                val initialWake = withTimeoutOrNull(WATCHDOG_FIRST_DELAY_MS) { networkEvents.receive() }
+                if (initialWake != null) delay(NETWORK_SETTLE_DELAY_MS)
+
+                while (isActive && isCurrent(gen)) {
+                    if (!hasPhysicalNetwork()) {
+                        replaceFromWatchdog(gen) { newGen -> enterWaitingForNetwork(newGen, whitelistOnly) }
                         return@launch
                     }
-                    delay(WATCHDOG_RETRY_DELAY_MS)
+                    val latency = verifyRunningTunnel(attempts = 1, preferredUrl = preferredUrl)
+                    if (!isCurrent(gen)) return@launch
+                    if (latency != null) {
+                        failures = 0
+                        VerifiedServerStore.updateLatency(serverId, latency)
+                        val current = VpnRuntimeState.state.value
+                        if (current.phase == VpnPhase.CONNECTED) {
+                            VpnRuntimeState.publish(current.copy(latencyMs = latency))
+                            updateNotification(
+                                connectedNotificationText(current.profileName ?: displayName(profile, serverId), latency, whitelistOnly),
+                                connected = true,
+                            )
+                        }
+                        val wokeByNet = withTimeoutOrNull(WATCHDOG_INTERVAL_MS) { networkEvents.receive() }
+                        if (wokeByNet != null) delay(NETWORK_SETTLE_DELAY_MS)
+                    } else {
+                        if (!hasPhysicalNetwork()) {
+                            replaceFromWatchdog(gen) { newGen -> enterWaitingForNetwork(newGen, whitelistOnly) }
+                            return@launch
+                        }
+                        failures++
+                        if (failures >= WATCHDOG_MAX_FAILURES) {
+                            VerifiedServerStore.markFailed(profile)
+                            profileVault.forgetGoodUri(profile.originalUri)
+                            val failed = setOf(FeedParser.identity(profile), serverId)
+                            replaceFromWatchdog(gen) { newGen ->
+                                publishStep(newGen, "Сервер перестал отвечать. Подбираем другой", reset = true, whitelistOnly = whitelistOnly)
+                                runAutoConnect(
+                                    gen = newGen,
+                                    initiallyExcluded = failed,
+                                    allowAnyFresh = true,
+                                    whitelistOnly = preferences.isWhitelistBypassEnabled(),
+                                )
+                            }
+                            return@launch
+                        }
+                        delay(WATCHDOG_RETRY_DELAY_MS)
+                    }
                 }
             }
         }
@@ -353,8 +627,7 @@ class MikeVpnService : VpnService() {
 
     /**
      * Fetches a tiny HTTPS page through the running Xray instance; returns the delay or null.
-     * When [preferredUrl] already succeeded during candidate probing, tries an independent
-     * endpoint first so the live tunnel is confirmed against two providers when possible.
+     * Tries independent endpoints first when [preferredUrl] already succeeded during probing.
      */
     private suspend fun verifyRunningTunnel(attempts: Int, preferredUrl: String? = null): Long? {
         val controller = coreController ?: return null
@@ -367,7 +640,7 @@ class MikeVpnService : VpnService() {
                 val delayMs = measureViaCore(controller, url)
                 if (delayMs != null) return delayMs
             }
-            if (index < attempts - 1) delay(1_000)
+            if (index < attempts - 1) delay(900L)
         }
         return null
     }
@@ -384,7 +657,11 @@ class MikeVpnService : VpnService() {
 
     // region tunnel
 
-    private suspend fun startTunnel(profile: VlessProfile, resolvedAddress: String? = null) = tunnelLock.withLock {
+    private suspend fun startTunnel(
+        gen: Long,
+        profile: VlessProfile,
+        resolvedAddress: String? = null,
+    ): Boolean = tunnelLock.withLock {
         stopTunnelLocked()
         var createdInterface: ParcelFileDescriptor? = null
         var createdController: CoreController? = null
@@ -396,6 +673,7 @@ class MikeVpnService : VpnService() {
                 HaGeZiBlocklistRepository.Snapshot(emptySet(), 0L, isStale = false)
             }
             if (adBlockEnabled) VariantDiagnostics.blocklistLoaded(blocklist.domains.size, blocklist.isStale, blocklist.fromCache)
+            if (!isCurrent(gen)) throw CancellationException("Superseded before tunnel establish")
 
             val builder = Builder()
                 .setSession("Mike VPN")
@@ -405,6 +683,7 @@ class MikeVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .addRoute("::", 0)
                 .addDnsServer("1.1.1.1")
+                .addDnsServer("8.8.8.8")
                 .addDnsServer("2606:4700:4700::1111")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
             applyAppRouting(builder)
@@ -437,15 +716,18 @@ class MikeVpnService : VpnService() {
             coreController = createdController
             createdInterface = null
             createdController = null
-            VpnRuntimeState.publish(
-                VpnRuntimeState.state.value.copy(
-                    message = blocklist.error,
-                    blockedDomainCount = blocklist.domains.size.takeIf { adBlockEnabled },
-                    blocklistStale = if (adBlockEnabled) blocklist.isStale else null,
-                    blocklistUpdatedAtMillis = blocklist.lastSuccessfulUpdateMillis.takeIf { it > 0L },
-                    blocklistFromCache = if (adBlockEnabled) blocklist.fromCache else null,
-                ),
-            )
+            if (isCurrent(gen)) {
+                VpnRuntimeState.publish(
+                    VpnRuntimeState.state.value.copy(
+                        message = blocklist.error,
+                        blockedDomainCount = blocklist.domains.size.takeIf { adBlockEnabled },
+                        blocklistStale = if (adBlockEnabled) blocklist.isStale else null,
+                        blocklistUpdatedAtMillis = blocklist.lastSuccessfulUpdateMillis.takeIf { it > 0L },
+                        blocklistFromCache = if (adBlockEnabled) blocklist.fromCache else null,
+                    ),
+                )
+            }
+            adBlockEnabled
         } catch (exception: Exception) {
             runCatching { createdController?.stopLoop() }
             runCatching { createdInterface?.close() }
@@ -485,7 +767,6 @@ class MikeVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
-        // Called from lifecycle callbacks too, so avoid suspending on the lock.
         stopTunnelLocked()
     }
 
@@ -527,33 +808,50 @@ class MikeVpnService : VpnService() {
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildNotification(message),
+            buildNotification(message, connected = false),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED else 0,
         )
     }
 
-    private fun updateNotification(message: String) {
+    private fun updateNotification(message: String, connected: Boolean) {
         runCatching {
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(message))
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification(message, connected))
         }
     }
 
-    private fun buildNotification(text: String) = NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(text: String, connected: Boolean) = NotificationCompat.Builder(this, CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_vpn_status)
-        .setContentTitle("Mike VPN")
-        .setContentText(text.take(80))
+        .setContentTitle(if (connected) "Mike VPN · Защищено" else "Mike VPN")
+        .setContentText(text.take(96))
         .setOngoing(true)
         .setOnlyAlertOnce(true)
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
-        .setContentIntent(PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        ))
+        .setContentIntent(
+            PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ),
+        )
+        .apply {
+            if (connected) {
+                addAction(
+                    0,
+                    "Сменить",
+                    PendingIntent.getService(
+                        this@MikeVpnService,
+                        2,
+                        Intent(this@MikeVpnService, MikeVpnService::class.java).setAction(ACTION_SWITCH_SERVER),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    ),
+                )
+            }
+        }
         .addAction(
             0,
-            "Отключить",
+            if (connected) "Отключить" else "Отмена",
             PendingIntent.getService(
                 this,
                 1,
@@ -580,6 +878,7 @@ class MikeVpnService : VpnService() {
 
     companion object {
         const val ACTION_AUTO_CONNECT = "com.mikevpn.client.action.AUTO_CONNECT"
+        const val ACTION_RECONNECT = "com.mikevpn.client.action.RECONNECT"
         const val ACTION_SWITCH_SERVER = "com.mikevpn.client.action.SWITCH_SERVER"
         const val ACTION_CONNECT_VERIFIED = "com.mikevpn.client.action.CONNECT_VERIFIED"
         const val ACTION_CONNECT = "com.mikevpn.client.action.CONNECT"
@@ -592,11 +891,13 @@ class MikeVpnService : VpnService() {
         private const val NOTIFICATION_ID = 31
         private const val MAX_CONNECT_ATTEMPTS = 5
         private const val TUNNEL_SETTLE_DELAY_MS = 350L
+        private const val NETWORK_SETTLE_DELAY_MS = 1_500L
+        private const val OFFLINE_POLL_MS = 4_000L
         private const val VERIFY_TIMEOUT_MS = 7_500L
         private const val INSTANT_RECONNECT_MAX_MS = 1_500L
         private const val WATCHDOG_FIRST_DELAY_MS = 20_000L
         private const val WATCHDOG_INTERVAL_MS = 30_000L
-        private const val WATCHDOG_RETRY_DELAY_MS = 4_000L
-        private const val WATCHDOG_MAX_FAILURES = 3
+        private const val WATCHDOG_RETRY_DELAY_MS = 3_500L
+        private const val WATCHDOG_MAX_FAILURES = 2
     }
 }

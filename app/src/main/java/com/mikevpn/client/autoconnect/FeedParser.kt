@@ -13,25 +13,29 @@ internal data class Candidate(
     val latencyMs: Int = Int.MAX_VALUE,
     /** True when the SNI matches a Russian/local domain often permitted on mobile whitelists. */
     val ruSni: Boolean = false,
-    /** True when tagged as coming from a whitelist/RU-SNI relay source. */
+    /** True when tagged as coming from a whitelist/RU-SNI relay source (and not Cloudflare). */
     val whitelist: Boolean = false,
-    /** True when the SNI is Cloudflare / pages.dev / workers.dev (frequently throttled/reset by DPI). */
+    /** True when the SNI or server IP belongs to Cloudflare (frequently throttled/reset by DPI). */
     val cfSni: Boolean = false,
 )
 
 /** Pure parsing/ordering logic for the community feed (kept free of Android types for unit tests). */
 internal object FeedParser {
     const val SCHEMA_VERSION = 3
-    private const val MAX_NODES = 2_000
+    private const val MAX_NODES = 2_500
     private const val VERIFIED_SHUFFLE_GROUP = 12
 
     private val ruSniSuffixes = listOf(
         ".ru", ".su", ".xn--p1ai", ".рф",
-        "vk.com", "vk.me", "userapi.com", "vkuservideo.net", "vkuseraudio.net",
-        "ok.ru", "okcdn.ru", "mycdn.me",
-        "yandex.com", "yandex.net", "yastatic.net", "yandexcloud.net",
-        "wildberries.by", "wbbasket.ru", "ozonusercontent.com",
-        "sberbank.com", "avito.st", "dzeninfra.ru", "max.im", "2gis.com",
+        "vk.com", "vk.me", "vk.cc", "vk-portal.net",
+        "userapi.com", "vkuservideo.net", "vkuseraudio.net",
+        "ok.ru", "okcdn.ru", "mycdn.me", "my.com", "mradx.net",
+        "yandex.com", "yandex.net", "yandex.by", "yandex.kz",
+        "yastatic.net", "yandexcloud.net",
+        "wildberries.by", "wbbasket.ru", "wbstatic.net",
+        "ozonusercontent.com", "ozon.travel",
+        "sberbank.com", "avito.st", "dzeninfra.ru",
+        "max.im", "2gis.com", "ngenix.net",
     )
     private val cfSniExact = setOf("cloudflare.com", "www.cloudflare.com", "speed.cloudflare.com", "one.one.one.one")
     private val cfSniSuffixes = listOf(".pages.dev", ".workers.dev", ".trycloudflare.com", ".cloudflare.net")
@@ -51,10 +55,12 @@ internal object FeedParser {
             val latency = node.get("latency_ms")?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asInt }.getOrNull() } ?: Int.MAX_VALUE
             val ruSni = (node.get("ru_sni")?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asBoolean }.getOrNull() } ?: false) ||
                 isRuSni(profile.serverName)
-            val whitelist = (node.get("whitelist")?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asBoolean }.getOrNull() } ?: false) ||
-                ruSni
             val cfSni = (node.get("cf_sni")?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asBoolean }.getOrNull() } ?: false) ||
-                isCfSni(profile.serverName)
+                isCfSni(profile.serverName) ||
+                isCloudflareIp(profile.server)
+            val rawWhitelist = (node.get("whitelist")?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asBoolean }.getOrNull() } ?: false) ||
+                ruSni
+            val whitelist = rawWhitelist && !cfSni
             val candidate = Candidate(profile, tier, verified, latency, ruSni, whitelist, cfSni)
             val id = identity(profile)
             val existing = unique[id]
@@ -118,20 +124,42 @@ internal object FeedParser {
         return cfIpv4Cidrs.any { (network, mask) -> (addr and mask) == network }
     }
 
+    /** True when the candidate can be used in strict Russian mobile whitelist bypass mode. */
+    fun isWhitelistEligible(candidate: Candidate, resolvedIp: String? = null): Boolean {
+        val isCf = candidate.cfSni || isCloudflareIp(candidate.profile.server) || isCloudflareIp(resolvedIp)
+        if (isCf) return false
+        return candidate.ruSni || candidate.whitelist || isRuSni(candidate.profile.serverName)
+    }
+
     /**
-     * Strict probe priority bucket (lower = probed first) after TCP resolution so fast-responding
-     * Cloudflare anycast edges never cut ahead of RU-SNI / whitelist / Reality relays.
+     * Strict probe priority bucket (lower = probed first) after TCP resolution.
+     * - Normal mode ([whitelistOnly] = false): puts all verified non-CF Reality (EU + RU-SNI) into
+     *   bucket 0 so the fastest local route wins by TCP RTT, while keeping Cloudflare last (8–9).
+     * - Whitelist bypass mode ([whitelistOnly] = true): prioritizes RU-SNI Reality (both verified
+     *   and RU-only unverified relays) and RU-CIDR whitelist nodes ahead of everything else.
      */
-    fun priorityBucket(candidate: Candidate, resolvedIp: String? = null): Int {
+    fun priorityBucket(candidate: Candidate, resolvedIp: String? = null, whitelistOnly: Boolean = false): Int {
         val isCf = candidate.cfSni || isCloudflareIp(candidate.profile.server) || isCloudflareIp(resolvedIp)
         if (isCf) return if (candidate.verified) 8 else 9
         val isReality = candidate.profile.security == "reality"
+        if (whitelistOnly) {
+            return when {
+                candidate.verified && candidate.ruSni && isReality -> 0
+                !candidate.verified && candidate.ruSni && isReality -> 1
+                candidate.verified && candidate.ruSni -> 2
+                candidate.verified && candidate.whitelist && isReality -> 3
+                !candidate.verified && candidate.ruSni -> 4
+                !candidate.verified && candidate.whitelist && isReality -> 5
+                candidate.verified && candidate.whitelist -> 6
+                else -> 7
+            }
+        }
         return when {
-            candidate.verified && candidate.ruSni -> 0
-            candidate.verified && candidate.whitelist && isReality -> 1
-            candidate.verified && isReality -> 2
+            candidate.verified && isReality -> 0
+            candidate.verified && candidate.ruSni -> 1
+            candidate.verified && candidate.whitelist -> 2
             !candidate.verified && candidate.ruSni -> 3
-            candidate.verified && candidate.whitelist -> 4
+            !candidate.verified && candidate.whitelist && isReality -> 4
             candidate.verified -> 5
             !candidate.verified && candidate.whitelist -> 6
             else -> 7
@@ -160,35 +188,52 @@ internal object FeedParser {
     fun identity(profile: VlessProfile): String = "${profile.server}:${profile.port}:${profile.uuid}"
 
     /**
-     * Probe order:
+     * Orders candidates for probing:
      * 1. Previously verified links on this phone (fastest reconnect).
-     * 2. ALL indexer-verified links interleaved across categories (RU-SNI/whitelist relays,
-     *    non-Cloudflare Reality, non-Cloudflare TLS, and Cloudflare-SNI last/lower-weight) so
-     *    neither strict mobile whitelists nor TSPU Cloudflare throttling stalls the search.
-     * 3. Unverified TCP-alive backup links, prioritizing RU-SNI/whitelist-only relays first,
-     *    then by source tier in shuffled order.
-     * Links in [excluded] (failed in this session) are dropped.
+     * 2. Indexer-verified links balanced across categories (or strictly RU/whitelist when
+     *    [whitelistOnly] is enabled).
+     * 3. Unverified TCP-alive backup links (RU-SNI & whitelist relays first).
      */
     fun order(
         candidates: List<Candidate>,
         preferred: List<VlessProfile>,
         excluded: Set<String>,
         random: java.util.Random = java.util.Random(),
+        whitelistOnly: Boolean = false,
     ): List<Candidate> {
         val preferredIds = preferred.map(::identity).toSet()
         val byId = candidates.associateBy { identity(it.profile) }
         val head = preferred.mapNotNull { profile ->
             val id = identity(profile)
-            if (id in excluded || !isEligibleForAuto(profile)) null
-            else byId[id] ?: Candidate(
-                profile = profile,
-                tier = -1,
-                ruSni = isRuSni(profile.serverName),
-                whitelist = isRuSni(profile.serverName),
-                cfSni = isCfSni(profile.serverName),
-            )
+            if (id in excluded || !isEligibleForAuto(profile)) {
+                null
+            } else {
+                val cf = isCfSni(profile.serverName) || isCloudflareIp(profile.server)
+                val ru = isRuSni(profile.serverName)
+                val resolved = byId[id] ?: Candidate(
+                    profile = profile,
+                    tier = -1,
+                    ruSni = ru,
+                    whitelist = ru && !cf,
+                    cfSni = cf,
+                )
+                if (whitelistOnly && !isWhitelistEligible(resolved)) null else resolved
+            }
         }
-        val remaining = candidates.filter { identity(it.profile) !in excluded && identity(it.profile) !in preferredIds }
+        val remaining = candidates.filter { candidate ->
+            val id = identity(candidate.profile)
+            id !in excluded &&
+                id !in preferredIds &&
+                (!whitelistOnly || isWhitelistEligible(candidate))
+        }
+        if (whitelistOnly) {
+            val verRu = remaining.filter { it.verified && it.ruSni }.sortedBy { it.latencyMs }
+            val unvRu = remaining.filter { !it.verified && it.ruSni }.shuffled(random)
+            val verWl = remaining.filter { it.verified && !it.ruSni && it.whitelist }.sortedBy { it.latencyMs }
+            val unvWl = remaining.filter { !it.verified && !it.ruSni && it.whitelist }.shuffled(random)
+            return head + verRu + unvRu + verWl + unvWl
+        }
+
         val verifiedAll = remaining.filter { it.verified }
         val proven = interleaveVerified(verifiedAll, random)
 
@@ -234,7 +279,6 @@ internal object FeedParser {
         val tlsNonCf = sortAndShuffle(verified.filter { !isCleanWhitelist(it) && !isCf(it) && it.profile.security != "reality" })
         val cf = sortAndShuffle(verified.filter { isCf(it) })
 
-        // Weighted round-robin: 2x RU-SNI/non-CF whitelist, 2x non-CF Reality, 1x non-CF TLS, plus 1x CF every 2 rounds.
         val out = ArrayList<Candidate>(verified.size)
         var round = 0
         while (wl.isNotEmpty() || realityNonCf.isNotEmpty() || tlsNonCf.isNotEmpty() || cf.isNotEmpty()) {

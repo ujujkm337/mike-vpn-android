@@ -27,6 +27,11 @@ internal class MikeVpnAppState(context: Context) {
         mutableState.update { it.copy(adBlockEnabled = enabled) }
     }
 
+    fun setWhitelistBypassEnabled(enabled: Boolean) {
+        preferences.setWhitelistBypassEnabled(enabled)
+        mutableState.update { it.copy(whitelistBypassEnabled = enabled) }
+    }
+
     fun saveAppRouting(mode: AppRoutingMode, selectedPackages: Set<String>) {
         preferences.saveAppRouting(mode, selectedPackages)
         mutableState.update { it.copy(appRoutingMode = mode, selectedPackages = selectedPackages.toSet()) }
@@ -45,6 +50,7 @@ internal class MikeVpnAppState(context: Context) {
     private fun loadState(): UserSettingsState = UserSettingsState(
         selectedProfile = profileVault.selectedUri()?.let { runCatching { VlessUriParser.parse(it) }.getOrNull() },
         adBlockEnabled = preferences.isAdBlockEnabled(),
+        whitelistBypassEnabled = preferences.isWhitelistBypassEnabled(),
         appRoutingMode = preferences.appRoutingMode(),
         selectedPackages = preferences.selectedPackages(),
         domainRules = preferences.domainRules(),
@@ -55,6 +61,7 @@ internal class MikeVpnAppState(context: Context) {
 internal data class UserSettingsState(
     val selectedProfile: VlessProfile?,
     val adBlockEnabled: Boolean,
+    val whitelistBypassEnabled: Boolean,
     val appRoutingMode: AppRoutingMode,
     val selectedPackages: Set<String>,
     val domainRules: List<DomainRule>,

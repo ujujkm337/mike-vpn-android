@@ -3,7 +3,6 @@ package com.mikevpn.client
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Bundle
 import android.widget.Toast
@@ -135,6 +134,7 @@ internal fun MikeVpnHome() {
 
     val selectedProfile = settings.selectedProfile
     val adBlockEnabled = settings.adBlockEnabled
+    val whitelistBypassEnabled = settings.whitelistBypassEnabled
     val appMode = settings.appRoutingMode
     val selectedPackages = settings.selectedPackages
     val domainRules = settings.domainRules
@@ -280,6 +280,7 @@ internal fun MikeVpnHome() {
                 MainTab.FILTERS -> FiltersScreen(
                     modifier = Modifier.weight(1f),
                     enabled = adBlockEnabled,
+                    whitelistBypassEnabled = whitelistBypassEnabled,
                     allowlistCount = adAllowlist.size,
                     domainRules = domainRules,
                     blockedCount = vpnState.blockedDomainCount,
@@ -287,6 +288,10 @@ internal fun MikeVpnHome() {
                     blocklistFromCache = vpnState.blocklistFromCache,
                     onEnabledChange = {
                         settingsStore.setAdBlockEnabled(it)
+                        if (vpnState.phase == VpnPhase.CONNECTED) pendingChanges = true
+                    },
+                    onWhitelistBypassChange = {
+                        settingsStore.setWhitelistBypassEnabled(it)
                         if (vpnState.phase == VpnPhase.CONNECTED) pendingChanges = true
                     },
                     onEditAllowlist = { showAdAllowlist = true },
@@ -452,8 +457,8 @@ private fun StatusHero(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = onChooseProfile, modifier = Modifier.weight(1f)) { Text("Профиль") }
                     when (state.phase) {
-                        VpnPhase.CONNECTED, VpnPhase.CONNECTING -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) {
-                            Text(if (state.phase == VpnPhase.CONNECTING) "Отмена" else "Отключить")
+                        VpnPhase.CONNECTED, VpnPhase.CONNECTING, VpnPhase.WAITING_NETWORK -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) {
+                            Text(if (state.phase == VpnPhase.CONNECTED) "Отключить" else "Отмена")
                         }
                         else -> Button(onClick = onAutoConnect, modifier = Modifier.weight(1.3f)) { Text("Автоподбор") }
                     }
@@ -467,7 +472,7 @@ private fun StatusHero(
                     OutlinedButton(onClick = onChooseProfile, modifier = Modifier.weight(1f)) { Text("Сменить") }
                     when (state.phase) {
                         VpnPhase.CONNECTED -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) { Text("Отключить") }
-                        VpnPhase.CONNECTING -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) {
+                        VpnPhase.CONNECTING, VpnPhase.WAITING_NETWORK -> Button(onClick = onDisconnect, modifier = Modifier.weight(1.3f)) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
                             Text("Отмена")
@@ -475,7 +480,7 @@ private fun StatusHero(
                         else -> Button(onClick = onConnect, modifier = Modifier.weight(1.3f)) { Text("Подключить") }
                     }
                 }
-                if (state.phase != VpnPhase.CONNECTING && state.phase != VpnPhase.CONNECTED) {
+                if (state.phase != VpnPhase.CONNECTING && state.phase != VpnPhase.CONNECTED && state.phase != VpnPhase.WAITING_NETWORK) {
                     OutlinedButton(onClick = onAutoConnect, modifier = Modifier.fillMaxWidth()) { Text("Автоподбор рабочего сервера") }
                 }
             }
@@ -505,7 +510,11 @@ private fun ProfilesScreen(modifier: Modifier, profile: VlessProfile?, phase: Vp
                     DetailRow("Секреты", "VLESS URI хранится в Android Keystore")
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(onClick = onManage, modifier = Modifier.weight(1f)) { Text("Управлять") }
-                        Button(onClick = onConnect, enabled = phase != VpnPhase.CONNECTING && phase != VpnPhase.CONNECTED, modifier = Modifier.weight(1f)) { Text("Подключить") }
+                        Button(
+                            onClick = onConnect,
+                            enabled = phase != VpnPhase.CONNECTING && phase != VpnPhase.CONNECTED && phase != VpnPhase.WAITING_NETWORK,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Подключить") }
                     }
                 }
             }
@@ -537,17 +546,30 @@ private fun RoutingScreen(modifier: Modifier, mode: AppRoutingMode, selectedCoun
 private fun FiltersScreen(
     modifier: Modifier,
     enabled: Boolean,
+    whitelistBypassEnabled: Boolean,
     allowlistCount: Int,
     domainRules: List<DomainRule>,
     blockedCount: Int?,
     blocklistStale: Boolean?,
     blocklistFromCache: Boolean?,
     onEnabledChange: (Boolean) -> Unit,
+    onWhitelistBypassChange: (Boolean) -> Unit,
     onEditAllowlist: () -> Unit,
     onEditDomainRules: () -> Unit,
 ) {
     ScrollPage(modifier) {
         SectionHeading("ФИЛЬТРАЦИЯ", "DNS и правила назначения")
+        Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Обход белых списков", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Автоподбор только среди RU-SNI и RU-whitelist узлов (без Cloudflare)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = whitelistBypassEnabled, onCheckedChange = onWhitelistBypassChange)
+                }
+            }
+        }
         Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -985,7 +1007,7 @@ private fun launchVpnService(context: Context, uri: String, restart: Boolean) {
 
 private fun statusColor(phase: VpnPhase): Color = when (phase) {
     VpnPhase.DISCONNECTED -> Color(0xFF99A9A1)
-    VpnPhase.CONNECTING -> Color(0xFFFFD479)
+    VpnPhase.CONNECTING, VpnPhase.WAITING_NETWORK -> Color(0xFFFFD479)
     VpnPhase.CONNECTED -> Color(0xFF9AF1C5)
     VpnPhase.ERROR -> Color(0xFFFF8F86)
 }
@@ -993,6 +1015,7 @@ private fun statusColor(phase: VpnPhase): Color = when (phase) {
 private fun phaseLabel(phase: VpnPhase): String = when (phase) {
     VpnPhase.DISCONNECTED -> "Не подключено"
     VpnPhase.CONNECTING -> "Подключение…"
+    VpnPhase.WAITING_NETWORK -> "Ожидание сети…"
     VpnPhase.CONNECTED -> "Защищённое соединение"
     VpnPhase.ERROR -> "Не удалось подключиться"
 }
